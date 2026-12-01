@@ -92,6 +92,7 @@ let latestPairingCode = null;
 let latestQrDataUrl = null;
 let botConnectionStatus = 'Initializing WhatsApp Socket...';
 let lastPairRequestTime = 0;
+let ignoreEnvSession = false; // Prevents old Render SESSION_DATA from blocking fresh QR/Pairing
 
 // ============================================================================
 // HTTP JSON & FIREBASE PERSISTENCE HELPERS (SURVIVES RENDER RESTARTS)
@@ -210,6 +211,7 @@ function clearAuthFolder() {
 // Restore creds.json (or multi-file bundle) from Render Environment Variable (SESSION_DATA)
 function restoreSessionFromEnv() {
     try {
+        if (ignoreEnvSession) return false;
         if (!ENV_SESSION_DATA || ENV_SESSION_DATA.trim().length < 20) return false;
         if (!fs.existsSync(AUTH_DIR)) {
             fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -677,12 +679,13 @@ app.get('/mode', (req, res) => {
 app.post('/pair', async (req, res) => {
     if (isConnected) return res.redirect('/');
     const now = Date.now();
-    if (now - lastPairRequestTime < 15000 && latestPairingCode) return res.redirect('/');
+    if (now - lastPairRequestTime < 15000 && latestPairingCode && latestPairingCode !== 'ERROR - TRY AGAIN') return res.redirect('/');
     lastPairRequestTime = now;
 
     const customPhone = (req.body.phone || req.query.phone || DEFAULT_BOT_NUMBER).replace(/[^0-9]/g, '');
     if (customPhone.length >= 10) pairingPhoneNumber = customPhone;
 
+    ignoreEnvSession = true;
     authMode = 'pair';
     latestPairingCode = 'GENERATING...';
     latestQrDataUrl = null;
@@ -695,7 +698,7 @@ app.post('/pair', async (req, res) => {
 app.get('/pair', async (req, res) => {
     if (isConnected) return res.redirect('/');
     const now = Date.now();
-    if (now - lastPairRequestTime < 15000 && latestPairingCode) {
+    if (now - lastPairRequestTime < 15000 && latestPairingCode && latestPairingCode !== 'ERROR - TRY AGAIN') {
         authMode = 'pair';
         return res.redirect('/');
     }
@@ -704,6 +707,7 @@ app.get('/pair', async (req, res) => {
     const customPhone = (req.query.phone || DEFAULT_BOT_NUMBER).replace(/[^0-9]/g, '');
     if (customPhone.length >= 10) pairingPhoneNumber = customPhone;
 
+    ignoreEnvSession = true;
     authMode = 'pair';
     latestPairingCode = 'GENERATING...';
     latestQrDataUrl = null;
@@ -717,6 +721,7 @@ app.get('/qr-mode', async (req, res) => {
     if (isConnected) return res.redirect('/');
     authMode = 'qr';
     if (!latestQrDataUrl) {
+        ignoreEnvSession = true;
         latestPairingCode = null;
         botConnectionStatus = 'Generating fresh QR code...';
         clearAuthFolder();
@@ -727,11 +732,12 @@ app.get('/qr-mode', async (req, res) => {
 
 app.get('/reset', async (req, res) => {
     isConnected = false;
+    ignoreEnvSession = true;
     lastPairRequestTime = 0;
     latestPairingCode = null;
     latestQrDataUrl = null;
     authMode = 'qr';
-    botConnectionStatus = 'Session wiped. Restarting socket...';
+    botConnectionStatus = 'Session wiped. Generating fresh QR code...';
     clearAuthFolder();
     await startRadioBot(true);
     res.redirect('/');
@@ -798,6 +804,10 @@ app.get('/', (req, res) => {
                     </form>
                     <div class="code-box" id="pair-code-box">${latestPairingCode || 'CLICK GENERATE ABOVE'}</div>
                 </div>
+                <div style="margin-top:16px; display:flex; justify-content:space-between; align-items:center;">
+                    <span style="font-size:12px; color:#8696a0;">QR or code not loading?</span>
+                    <a class="btn btn-danger" style="padding:8px 14px; font-size:12px;" href="/reset">🧹 Hard Reset & Fresh QR</a>
+                </div>
             </div>
         </div>
         <script>
@@ -816,9 +826,17 @@ app.get('/', (req, res) => {
                         badge.textContent = data.authMode === 'pair' ? 'PAIRING MODE' : 'QR SCAN MODE';
                         document.getElementById('connected-view').style.display = 'none';
                         document.getElementById('login-view').style.display = 'block';
-                        if (data.authMode === 'qr' && data.qrDataUrl) {
-                            document.getElementById('qr-container').innerHTML = '<div class="qr-box"><img src="' + data.qrDataUrl + '" width="260" height="260"/></div>';
+                        if (data.authMode === 'qr') {
+                            document.getElementById('qr-section').style.display = 'block';
+                            document.getElementById('pair-section').style.display = 'none';
+                            if (data.qrDataUrl) {
+                                document.getElementById('qr-container').innerHTML = '<div class="qr-box"><img src="' + data.qrDataUrl + '" width="260" height="260"/></div>';
+                            } else {
+                                document.getElementById('qr-container').innerHTML = '<p style="color:#00a884; padding:30px;">⏳ Waiting for fresh QR code... (Click Hard Reset below if stuck)</p>';
+                            }
                         } else if (data.authMode === 'pair') {
+                            document.getElementById('qr-section').style.display = 'none';
+                            document.getElementById('pair-section').style.display = 'block';
                             document.getElementById('pair-code-box').textContent = data.pairingCode || 'CLICK GENERATE ABOVE';
                         }
                     }
@@ -1144,18 +1162,24 @@ async function startRadioBot(forceRestart = false) {
                     try {
                         latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 280 });
                         botConnectionStatus = 'Ready! Scan the QR Code on screen.';
-                    } catch (qrErr) {}
+                        console.log('📷 New QR Code generated and ready at /');
+                    } catch (qrErr) {
+                        console.error('QR generation error:', qrErr.message);
+                    }
                 } else if (authMode === 'pair' && !pairingRequestedForThisSocket) {
                     pairingRequestedForThisSocket = true;
                     try {
-                        await delay(2000);
+                        await delay(1500);
                         if (mySocketId !== currentSocketId || sock.authState.creds.registered) return;
                         const cleanNum = pairingPhoneNumber.replace(/[^0-9]/g, '');
                         const code = await sock.requestPairingCode(cleanNum);
                         latestPairingCode = code?.match(/.{1,4}/g)?.join('-') || code;
                         botConnectionStatus = `Enter code ${latestPairingCode} on WhatsApp (+${cleanNum})`;
+                        console.log(`🔑 8-DIGIT PAIRING CODE FOR +${cleanNum}: ${latestPairingCode}`);
                     } catch (pairErr) {
-                        botConnectionStatus = `Pairing wait: ${pairErr.message}`;
+                        console.error('Pairing code error:', pairErr.message);
+                        latestPairingCode = 'ERROR - TRY AGAIN';
+                        botConnectionStatus = `Pairing error: ${pairErr.message}`;
                     }
                 }
             }
@@ -1168,10 +1192,11 @@ async function startRadioBot(forceRestart = false) {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
 
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                    ignoreEnvSession = true;
                     clearAuthFolder();
                     latestPairingCode = null;
                     latestQrDataUrl = null;
-                    botConnectionStatus = 'Logged out. Ready for fresh pairing...';
+                    botConnectionStatus = 'Logged out. Generating fresh QR code...';
                     setTimeout(() => startRadioBot(false), 3000);
                 } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
                     botConnectionStatus = 'Handshake complete! Finalizing login...';
