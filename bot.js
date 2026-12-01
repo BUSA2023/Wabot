@@ -835,6 +835,26 @@ app.get('/', (req, res) => {
 app.get('/qr', (req, res) => res.redirect('/mode?type=qr'));
 app.get('/ping', (req, res) => res.status(200).send('PONG - RadioBot Awake 24/7'));
 
+// Reset broken Signal message sessions (fixes Bad MAC) WITHOUT logging out WhatsApp
+app.get('/heal', async (req, res) => {
+    try {
+        if (fs.existsSync(AUTH_DIR)) {
+            const files = fs.readdirSync(AUTH_DIR);
+            for (const f of files) {
+                if (f.startsWith('session-') || f.startsWith('sender-key-')) {
+                    fs.unlinkSync(path.join(AUTH_DIR, f));
+                }
+            }
+        }
+        if (activeSock && isConnected && typeof activeSock.assertSessions === 'function') {
+            await activeSock.assertSessions([OWNER_NUMBER], true);
+        }
+        res.status(200).send('✅ Signal sessions refreshed! Send .menu on WhatsApp now.');
+    } catch (e) {
+        res.status(500).send('Heal error: ' + e.message);
+    }
+});
+
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 24/7 Keep-Alive & Radio Server running on port ${PORT}`);
     console.log(`👑 Owner Number configured: +${RAW_OWNER}`);
@@ -1051,6 +1071,15 @@ setInterval(() => {
 // ============================================================================
 const logger = pino({ level: 'silent' });
 
+// Lightweight retry cache required by Baileys to auto-recover from "Bad MAC" errors
+const retryMap = new Map();
+const msgRetryCounterCache = {
+    get: (key) => retryMap.get(key),
+    set: (key, val) => retryMap.set(key, val),
+    del: (key) => retryMap.delete(key),
+    flushAll: () => retryMap.clear()
+};
+
 // Fetch all groups the bot is currently in and refresh cachedGroupsList
 async function refreshParticipatingGroups(sock) {
     const groupsObj = await sock.groupFetchAllParticipating();
@@ -1089,6 +1118,7 @@ async function startRadioBot(forceRestart = false) {
             version,
             logger,
             auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
+            msgRetryCounterCache,
             browser: Browsers.ubuntu('Chrome'),
             markOnlineOnConnect: true,
             syncFullHistory: false,
@@ -1167,6 +1197,10 @@ async function startRadioBot(forceRestart = false) {
                 try {
                     if (typeof sock.uploadPreKeysToServerIfRequired === 'function') await sock.uploadPreKeysToServerIfRequired();
                     else if (typeof sock.uploadPreKeys === 'function') await sock.uploadPreKeys();
+                    // Force fresh Signal session with Owner DM so post-redeploy commands decrypt cleanly
+                    if (typeof sock.assertSessions === 'function') {
+                        await sock.assertSessions([OWNER_NUMBER], true);
+                    }
                 } catch (e) {}
 
                 if (requestQueue.length === 0 && DEFAULT_GITHUB_REPO) {
