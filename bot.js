@@ -14,6 +14,7 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
     Browsers,
     delay
@@ -1107,6 +1108,61 @@ async function refreshParticipatingGroups(sock) {
     return cachedGroupsList;
 }
 
+// Fetch the live WhatsApp Web client version to prevent 405 Connection Failure errors
+async function getLiveWhatsAppVersion() {
+    // 1. Try Baileys live WA Web fetcher first (checks isLatest because Baileys does not throw on failure)
+    if (typeof fetchLatestWaWebVersion === 'function') {
+        try {
+            const r = await fetchLatestWaWebVersion();
+            if (r && r.isLatest && Array.isArray(r.version)) {
+                console.log('🌐 Using live WA Web version (fetchLatestWaWebVersion):', r.version.join('.'));
+                return r.version;
+            }
+        } catch (e) {}
+    }
+
+    // 2. Directly read client_revision from web.whatsapp.com/sw.js
+    try {
+        const rev = await new Promise((resolve) => {
+            const req = https.get('https://web.whatsapp.com/sw.js', {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                }
+            }, (res) => {
+                let data = '';
+                res.on('data', chunk => { data += chunk; });
+                res.on('end', () => {
+                    const match = data.match(/"client_revision":(\d+)/);
+                    resolve(match ? parseInt(match[1], 10) : null);
+                });
+            });
+            req.on('error', () => resolve(null));
+            req.setTimeout(8000, () => { req.destroy(); resolve(null); });
+        });
+        if (rev) {
+            const ver = [2, 3000, rev];
+            console.log('🌐 Using live WA Web version (sw.js):', ver.join('.'));
+            return ver;
+        }
+    } catch (e) {}
+
+    // 3. Try fetchLatestBaileysVersion if isLatest is true
+    if (typeof fetchLatestBaileysVersion === 'function') {
+        try {
+            const r = await fetchLatestBaileysVersion();
+            if (r && r.isLatest && Array.isArray(r.version)) {
+                console.log('🌐 Using Baileys repo version:', r.version.join('.'));
+                return r.version;
+            }
+        } catch (e) {}
+    }
+
+    // 4. Current late-2026 fallback version
+    const fallback = [2, 3000, 1056109635];
+    console.log('🌐 Using fallback WA Web version:', fallback.join('.'));
+    return fallback;
+}
+
 async function startRadioBot(forceRestart = false) {
     if (isConnecting && !forceRestart) return;
     isConnecting = true;
@@ -1126,18 +1182,14 @@ async function startRadioBot(forceRestart = false) {
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
-        let version = [2, 3000, 1015901307];
-        try {
-            const latest = await fetchLatestBaileysVersion();
-            if (latest && latest.version) version = latest.version;
-        } catch (e) {}
+        const version = await getLiveWhatsAppVersion();
 
         const sock = makeWASocket({
             version,
             logger,
             auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
             msgRetryCounterCache,
-            browser: Browsers.ubuntu('Chrome'),
+            browser: typeof Browsers.macOS === 'function' ? Browsers.macOS('Chrome') : ['Mac OS', 'Chrome', '14.4.1'],
             markOnlineOnConnect: true,
             syncFullHistory: false,
             generateHighQualityLinkPreview: false,
@@ -1205,8 +1257,9 @@ async function startRadioBot(forceRestart = false) {
                     botConnectionStatus = 'Syncing with new deploy instance...';
                     setTimeout(() => startRadioBot(false), 8000);
                 } else {
+                    const retryDelay = statusCode === 405 ? 6000 : 2500;
                     botConnectionStatus = `Auto-reconnecting session (Code ${statusCode || 'network'})...`;
-                    setTimeout(() => startRadioBot(false), 2500);
+                    setTimeout(() => startRadioBot(false), retryDelay);
                 }
             }
 
