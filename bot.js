@@ -982,12 +982,15 @@ async function startSchedulerBot(forceRestart = false) {
             markOnlineOnConnect: true,
             syncFullHistory: false,
             generateHighQualityLinkPreview: false,
-            shouldIgnoreJid: (jid) => !jid || jid.endsWith('@newsletter') || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
+            // Ignore incoming group messages (@g.us) so Baileys never tries to decrypt group chatter
+            // or fire failing sendRetryRequest / sendPeerDataOperationMessage calls.
+            // Outgoing scheduled messages to groups still work normally.
+            shouldIgnoreJid: (jid) => !jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 20000,
             retryRequestDelayMs: 1000,
-            maxMsgRetryCount: 5,
+            maxMsgRetryCount: 2,
             // Return the real stored message on retry, or undefined so no placeholder text is ever sent
             getMessage: async (key) => {
                 if (key && key.id && sentMessagesStore.has(key.id)) {
@@ -1418,6 +1421,11 @@ function gracefulShutdown(signal) {
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('uncaughtException', (err) => console.error('Caught exception:', err.message));
-process.on('unhandledRejection', (reason) => console.error('Unhandled rejection:', reason));
+process.on('unhandledRejection', (reason) => {
+    const msg = reason?.message || String(reason || '');
+    // Suppress noisy Baileys 400 bad-request peer retry rejections
+    if (msg.includes('bad-request') && reason?.data === 400) return;
+    console.error('Unhandled rejection:', msg);
+});
 
 startSchedulerBot(false);
