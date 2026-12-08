@@ -1,10 +1,16 @@
 /**
  * ============================================================================
- * WHATSAPP HIGH-QUALITY RADIO, SCHEDULER & PRAYER REMINDER BOT (v3.5)
+ * WHATSAPP AUTO-SCHEDULER & PRAYER REMINDER BOT (v4.0)
  * ============================================================================
+ * Strict Group Policy:
+ * - In the connected/bound WhatsApp group, ONLY scheduled messages are sent.
+ * - All RadioBot, song streaming, anti-link, and group command replies have
+ *   been completely removed.
+ * - Manage groups and schedules privately via Owner DM (.groups, .bind, .schedule).
+ *
  * Pre-Configured Numbers & Live Render Server:
  * - Live URL:     https://wabot-cuf9.onrender.com
- * - Owner Number: +91 9539601481 (Controls Queue, Binding & Schedules via DM)
+ * - Owner Number: +91 9539601481 (Controls Binding & Schedules via DM)
  * - Bot Number:   +91 9656977828 (QR & 8-Digit Pairing Login)
  * ============================================================================
  */
@@ -22,12 +28,9 @@ const {
 const pino = require('pino');
 const express = require('express');
 const QRCode = require('qrcode');
-const yts = require('yt-search');
-const ytdl = require('@distube/ytdl-core');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
-const http = require('http');
 
 // ============================================================================
 // CONFIGURATION
@@ -43,9 +46,6 @@ const DEFAULT_BOT_NUMBER = (process.env.BOT_NUMBER || '919656977828').replace(/[
 
 // Your Live Render URL for automatic 24/7 self-pinging
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || 'https://wabot-cuf9.onrender.com';
-
-// Default GitHub Repo for syncing .mp3 files live without redeploying
-const DEFAULT_GITHUB_REPO = process.env.GITHUB_REPO || 'https://github.com/BUSA2023/Wabot';
 
 // HIM Pullanithazham Student Prayer Portal Configuration (Firebase Firestore + 9:00 PM Auto-Reminder)
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'prayers-9';
@@ -63,24 +63,25 @@ const BOUND_GROUP_FILE = path.join(__dirname, 'bound_group.json');
 const SCHEDULES_FILE = path.join(__dirname, 'schedules.json');
 
 // In-Memory State
-let requestQueue = [];
 let targetGroupJid = null;
 let targetGroupName = '';
 let cachedGroupsList = []; // Stores numbered groups list for DM .bind <number>
 let scheduledMessages = []; // Stores automatic scheduled messages
 let isCheckingSchedules = false;
-
-let nowPlaying = null;
-let nowPlayingStartTime = 0;
-let sendAsVoiceNote = false; // false = Stereo MP3 Player, true = Voice Note (PTT) auto-play bubble
-let autoDjEnabled = true;
-let antiLinkEnabled = true; // Automatically delete WhatsApp invite links in bound group
-let autoDjTimer = null;
 let wsKeepAliveInterval = null;
-let lastPlayedAudioKey = null;
-let lastPlayedJid = null;
-let currentDownloadAbort = null;
-let latestAudioBuffer = null;
+
+// Stores recently sent messages by ID so WhatsApp retry receipts resend the real
+// scheduled message instead of a placeholder string like "WA RadioBot".
+const sentMessagesStore = new Map();
+function rememberSentMessage(sentMsg, text) {
+    const msgId = sentMsg?.key?.id;
+    if (!msgId || !text) return;
+    sentMessagesStore.set(msgId, { conversation: text });
+    if (sentMessagesStore.size > 500) {
+        const oldestKey = sentMessagesStore.keys().next().value;
+        sentMessagesStore.delete(oldestKey);
+    }
+}
 
 // Connection & Anti-Race Lock State
 let activeSock = null;
@@ -357,6 +358,7 @@ function getKeralaISTNow() {
 }
 
 // Check every 30 seconds if any scheduled message matches current Kerala IST day & time
+// NOTE: This is the ONLY automatic feature that sends messages to the connected group.
 async function checkAndSendScheduledMessages() {
     if (!activeSock || !isConnected || isCheckingSchedules || scheduledMessages.length === 0) return;
     isCheckingSchedules = true;
@@ -380,7 +382,8 @@ async function checkAndSendScheduledMessages() {
             if (!destination) continue;
 
             try {
-                await activeSock.sendMessage(destination, { text: sched.message });
+                const sentMsg = await activeSock.sendMessage(destination, { text: sched.message });
+                rememberSentMessage(sentMsg, sched.message);
                 sched.lastSentKey = runKey;
                 // Disable one-time date schedules automatically after sending
                 if (sched.dayType === 'date') sched.enabled = false;
@@ -420,7 +423,7 @@ app.use((req, res, next) => {
     next();
 });
 
-// Direct WhatsApp Message Webhook for HIM Pullanithazham Student Prayer Portal
+// Direct WhatsApp Message Webhook for HIM Pullanithazham Student Prayer Portal (Individual DMs only)
 app.post('/send-reminder', async (req, res) => {
     try {
         if (!activeSock || !isConnected) {
@@ -481,144 +484,9 @@ app.get('/status', (req, res) => {
         ownerNumber: RAW_OWNER,
         boundGroup: targetGroupName || targetGroupJid || null,
         scheduledCount: scheduledMessages.length,
-        queueLength: requestQueue.length,
-        nowPlaying: nowPlaying ? nowPlaying.title : null,
-        nowPlayingUrl: nowPlaying ? '/stream-current' : null,
-        nowPlayingStartTime,
-        hasAudioBuffer: Boolean(latestAudioBuffer),
         hasSessionBackup: Boolean(getSessionBackupString()),
         usingEnvBackup: Boolean(ENV_SESSION_DATA)
     });
-});
-
-// Serve the currently playing MP3 buffer directly for the Live Web Radio Player
-app.get('/stream-current', (req, res) => {
-    if (!latestAudioBuffer) {
-        return res.status(404).send('No song currently loaded in memory.');
-    }
-    res.set({
-        'Content-Type': 'audio/mpeg',
-        'Content-Length': latestAudioBuffer.length,
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-cache, no-store, must-revalidate'
-    });
-    res.send(latestAudioBuffer);
-});
-
-// Direct Web Trigger for !skip and !play from the /radio page
-app.post('/radio-action', async (req, res) => {
-    const action = req.body.action;
-    if (!activeSock || !isConnected) {
-        return res.status(400).json({ ok: false, msg: 'Bot not connected to WhatsApp' });
-    }
-    const target = targetGroupJid || OWNER_NUMBER;
-    if (action === 'skip' || action === 'play') {
-        activeSock.ev.emit('messages.upsert', {
-            messages: [{
-                key: { remoteJid: target, fromMe: true, id: 'WEB_' + Date.now() },
-                message: { conversation: action === 'skip' ? '!skip' : '!play' }
-            }],
-            type: 'notify'
-        });
-        return res.json({ ok: true });
-    }
-    res.json({ ok: false });
-});
-
-// Live Synchronized Web Radio Room
-app.get('/radio', (req, res) => {
-    res.status(200).send(`
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>📻 Kk Live Group Voice-Chat Radio</title>
-        <style>
-            * { box-sizing: border-box; }
-            body { font-family: system-ui, sans-serif; background: #0b141a; color: #e9edef; padding: 16px; max-width: 520px; margin: 0 auto; text-align: center; }
-            .card { background: #1f2c34; border-radius: 20px; padding: 24px; border: 1px solid #2a3942; box-shadow: 0 12px 30px rgba(0,0,0,0.5); margin-top: 12px; }
-            .disc { width: 88px; height: 88px; border-radius: 50%; background: linear-gradient(135deg, #00a884, #059669); display: flex; align-items: center; justify-content: center; font-size: 38px; margin: 0 auto 14px; animation: spin 5s linear infinite; }
-            @keyframes spin { 100% { transform: rotate(360deg); } }
-            .btn { background: #00a884; color: #0b141a; font-weight: 800; padding: 15px 20px; border-radius: 12px; border: none; cursor: pointer; font-size: 15px; width: 100%; margin-top: 12px; box-shadow: 0 4px 15px rgba(0,168,132,0.3); }
-            .controls { display: flex; gap: 10px; margin-top: 12px; }
-            .btn-ctrl { flex: 1; background: #2a3942; color: #e9edef; font-weight: 700; padding: 11px 14px; border-radius: 10px; border: 1px solid #374852; cursor: pointer; font-size: 13px; }
-            .btn-ctrl:hover { background: #374852; }
-            audio { width: 100%; margin-top: 14px; border-radius: 10px; }
-        </style>
-    </head>
-    <body>
-        <div class="card">
-            <div class="disc">🎧</div>
-            <div style="font-size:11px; color:#00a884; font-weight:700; text-transform:uppercase; letter-spacing:1px;">Kk Group Voice-Chat Live Speaker</div>
-            <h2 id="song-title" style="margin:8px 0; font-size:18px;">Waiting for song (!play)...</h2>
-            <p id="sync-status" style="font-size:12px; color:#8696a0; margin:4px 0;">Tap the green button below once, then go back to your WhatsApp Voice Chat!</p>
-            <button class="btn" id="unlock-btn" onclick="enableAudio()">🔊 TAP HERE TO JOIN LIVE VOICE-CHAT AUDIO</button>
-            <audio id="radio-audio" controls playsinline></audio>
-            <div class="controls">
-                <button class="btn-ctrl" onclick="triggerAction('play')">▶️ Play Queue</button>
-                <button class="btn-ctrl" onclick="triggerAction('skip')">⏭️ Skip Song</button>
-            </div>
-        </div>
-        <script>
-            let lastStartTime = 0;
-            let audioUnlocked = false;
-            const audioEl = document.getElementById('radio-audio');
-            const unlockBtn = document.getElementById('unlock-btn');
-            const syncStatus = document.getElementById('sync-status');
-
-            function enableAudio() {
-                audioUnlocked = true;
-                unlockBtn.textContent = '✅ LIVE VOICE-CHAT AUDIO ACTIVE';
-                unlockBtn.style.background = '#059669';
-                unlockBtn.style.color = '#ffffff';
-                if (lastStartTime > 0) {
-                    const elapsedSec = Math.max(0, Math.floor((Date.now() - lastStartTime) / 1000));
-                    audioEl.src = '/stream-current?t=' + lastStartTime;
-                    audioEl.currentTime = elapsedSec;
-                }
-                audioEl.play().catch(() => {});
-            }
-
-            async function triggerAction(action) {
-                enableAudio();
-                syncStatus.textContent = '⏳ Sending ' + action.toUpperCase() + ' command to bot...';
-                await fetch('/radio-action', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action })
-                });
-            }
-
-            async function syncRadio() {
-                try {
-                    const res = await fetch('/status');
-                    const data = await res.json();
-                    const titleEl = document.getElementById('song-title');
-                    if (data.nowPlaying && data.hasAudioBuffer) {
-                        titleEl.textContent = '🎵 ' + data.nowPlaying;
-                        if (data.nowPlayingStartTime !== lastStartTime) {
-                            lastStartTime = data.nowPlayingStartTime;
-                            const elapsedSec = Math.max(0, Math.floor((Date.now() - lastStartTime) / 1000));
-                            audioEl.src = '/stream-current?t=' + lastStartTime;
-                            audioEl.onloadedmetadata = () => {
-                                if (elapsedSec < audioEl.duration - 2) audioEl.currentTime = elapsedSec;
-                            };
-                            if (audioUnlocked) audioEl.play().catch(() => {});
-                        }
-                        syncStatus.textContent = '🟢 Live Synced • ' + data.queueLength + ' song(s) in queue';
-                    } else {
-                        titleEl.textContent = 'No song playing right now';
-                        syncStatus.textContent = 'Tap "Play Queue" above or send !play in WhatsApp!';
-                    }
-                } catch (e) {}
-            }
-            setInterval(syncRadio, 2000);
-            syncRadio();
-        </script>
-    </body>
-    </html>
-    `);
 });
 
 // Endpoint to get the Base64 SESSION_DATA backup string for Render Environment Variables
@@ -692,7 +560,7 @@ app.post('/pair', async (req, res) => {
     latestQrDataUrl = null;
     botConnectionStatus = `Generating fresh 8-digit pairing code for +${pairingPhoneNumber}...`;
     clearAuthFolder();
-    await startRadioBot(true);
+    await startSchedulerBot(true);
     res.redirect('/');
 });
 
@@ -714,7 +582,7 @@ app.get('/pair', async (req, res) => {
     latestQrDataUrl = null;
     botConnectionStatus = `Generating fresh 8-digit pairing code for +${pairingPhoneNumber}...`;
     clearAuthFolder();
-    await startRadioBot(true);
+    await startSchedulerBot(true);
     res.redirect('/');
 });
 
@@ -726,7 +594,7 @@ app.get('/qr-mode', async (req, res) => {
         latestPairingCode = null;
         botConnectionStatus = 'Generating fresh QR code...';
         clearAuthFolder();
-        await startRadioBot(true);
+        await startSchedulerBot(true);
     }
     res.redirect('/');
 });
@@ -740,7 +608,7 @@ app.get('/reset', async (req, res) => {
     authMode = 'qr';
     botConnectionStatus = 'Session wiped. Generating fresh QR code...';
     clearAuthFolder();
-    await startRadioBot(true);
+    await startSchedulerBot(true);
     res.redirect('/');
 });
 
@@ -752,7 +620,7 @@ app.get('/', (req, res) => {
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>WA RadioBot & Scheduler Hub (v3.5)</title>
+        <title>WA Auto-Scheduler Hub (v4.0)</title>
         <style>
             * { box-sizing: border-box; }
             body { font-family: system-ui, -apple-system, sans-serif; background: #0b141a; color: #e9edef; padding: 20px; max-width: 680px; margin: 0 auto; }
@@ -772,18 +640,19 @@ app.get('/', (req, res) => {
     <body>
         <div class="card">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-                <h2 style="margin:0;">📻 WA Bot v3.5 (Radio + Scheduler)</h2>
+                <h2 style="margin:0;">⏰ WA Auto-Scheduler Bot v4.0</h2>
                 <span class="badge" id="conn-badge">Checking...</span>
             </div>
             <p style="color:#8696a0; font-size:14px; margin-top:8px;">
                 <strong>Status:</strong> <span id="status-text" style="color:#00a884; font-weight:bold;">${botConnectionStatus}</span><br>
-                <strong>Owner DM:</strong> +${RAW_OWNER} &bull; <strong>Bot Line:</strong> +<span id="bot-num">${pairingPhoneNumber}</span>
+                <strong>Owner DM:</strong> +${RAW_OWNER} &bull; <strong>Bot Line:</strong> +<span id="bot-num">${pairingPhoneNumber}</span><br>
+                <strong>Connected Group:</strong> <span id="bound-group-text">${targetGroupName || targetGroupJid || 'Not bound yet'}</span> &bull; <strong>Schedules:</strong> <span id="sched-count">${scheduledMessages.length}</span>
             </p>
             <hr style="border-color:#2a3942; margin: 18px 0;">
 
             <div id="connected-view" style="display:none; text-align:center; padding:10px 0;">
-                <h3 style="color:#00a884; font-size:22px; margin-bottom:8px;">✅ WhatsApp Bot is Linked & Online 24/7!</h3>
-                <p style="font-size:14px; color:#d1d7db;">Send <code>.groups</code> then <code>.bind 1</code> in DM to bind a group, and <code>.schedule daily 07:00 Assalamu Alaikum!</code> to automate messages.</p>
+                <h3 style="color:#00a884; font-size:22px; margin-bottom:8px;">✅ WhatsApp Scheduler Bot is Online 24/7!</h3>
+                <p style="font-size:14px; color:#d1d7db;">Connected group receives <strong>only scheduled messages</strong>.<br>Control everything privately in DM with <code>.groups</code>, <code>.bind 1</code>, and <code>.schedule daily 07:00 Assalamu Alaikum!</code></p>
                 <div style="margin-top:16px; display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
                     <a class="btn" href="/backup">🔐 Get SESSION_DATA Key</a>
                     <a class="btn btn-danger" href="/reset">🔌 Disconnect / Relink</a>
@@ -818,6 +687,8 @@ app.get('/', (req, res) => {
                     const data = await res.json();
                     document.getElementById('status-text').textContent = data.status;
                     document.getElementById('bot-num').textContent = data.botNumber;
+                    document.getElementById('bound-group-text').textContent = data.boundGroup || 'Not bound yet';
+                    document.getElementById('sched-count').textContent = data.scheduledCount || 0;
                     const badge = document.getElementById('conn-badge');
                     if (data.isConnected) {
                         badge.textContent = 'ONLINE 24/7';
@@ -852,7 +723,7 @@ app.get('/', (req, res) => {
 });
 
 app.get('/qr', (req, res) => res.redirect('/mode?type=qr'));
-app.get('/ping', (req, res) => res.status(200).send('PONG - RadioBot Awake 24/7'));
+app.get('/ping', (req, res) => res.status(200).send('PONG - Scheduler Bot Awake 24/7'));
 
 // Reset broken Signal message sessions (fixes Bad MAC) WITHOUT logging out WhatsApp
 app.get('/heal', async (req, res) => {
@@ -868,14 +739,14 @@ app.get('/heal', async (req, res) => {
         if (activeSock && isConnected && typeof activeSock.assertSessions === 'function') {
             await activeSock.assertSessions([OWNER_NUMBER], true);
         }
-        res.status(200).send('✅ Signal sessions refreshed! Send .menu on WhatsApp now.');
+        res.status(200).send('✅ Signal sessions refreshed! Send .menu in DM on WhatsApp now.');
     } catch (e) {
         res.status(500).send('Heal error: ' + e.message);
     }
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 24/7 Keep-Alive & Radio Server running on port ${PORT}`);
+    console.log(`🌐 24/7 Keep-Alive & Scheduler Server running on port ${PORT}`);
     console.log(`👑 Owner Number configured: +${RAW_OWNER}`);
     console.log(`🤖 Bot Number configured:   +${pairingPhoneNumber}`);
 
@@ -889,88 +760,7 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 // ============================================================================
-// GITHUB & DIRECT MP3 DOWNLOAD HELPERS
-// ============================================================================
-function normalizeGitHubMp3Url(rawUrl) {
-    let url = rawUrl.trim();
-    if (url.includes('github.com') && url.includes('/blob/')) {
-        url = url.replace('https://github.com/', 'https://raw.githubusercontent.com/').replace('/blob/', '/');
-    }
-    try { url = encodeURI(decodeURI(url)); } catch (e) {}
-    return url;
-}
-
-function downloadDirectMp3(fileUrl, destPath) {
-    return new Promise((resolve, reject) => {
-        const safeUrl = normalizeGitHubMp3Url(fileUrl);
-        const client = safeUrl.startsWith('https') ? https : http;
-        const req = client.get(safeUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': '*/*' }
-        }, (res) => {
-            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return downloadDirectMp3(res.headers.location, destPath).then(resolve).catch(reject);
-            }
-            if (res.statusCode !== 200) return reject(new Error(`HTTP Status ${res.statusCode}`));
-            const fileStream = fs.createWriteStream(destPath);
-            res.pipe(fileStream);
-            fileStream.on('finish', () => {
-                fileStream.close(() => {
-                    try {
-                        if (fs.statSync(destPath).size < 1024) return reject(new Error('Downloaded file too small'));
-                        resolve(destPath);
-                    } catch (e) { reject(e); }
-                });
-            });
-            fileStream.on('error', (err) => {
-                if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
-                reject(err);
-            });
-        });
-        req.on('error', reject);
-        req.setTimeout(60000, () => { req.destroy(); reject(new Error('Download timeout (60s)')); });
-    });
-}
-
-function fetchGitHubRepoMp3s(repoUrl) {
-    return new Promise((resolve, reject) => {
-        try {
-            const cleaned = repoUrl.trim().replace(/\/+$/, '');
-            const match = cleaned.match(/github\.com\/([^/]+)\/([^/]+)(?:\/tree\/([^/]+)(?:\/(.*))?)?/i);
-            if (!match) return reject(new Error('Invalid GitHub repository URL.'));
-            const owner = match[1], repo = match[2].replace(/\.git$/i, ''), branch = match[3] || '', subPath = match[4] || '';
-            const apiPath = `/repos/${owner}/${repo}/contents/${subPath}${branch ? `?ref=${branch}` : ''}`;
-
-            https.get({
-                hostname: 'api.github.com',
-                path: apiPath,
-                headers: { 'User-Agent': 'WA-RadioBot-v3.5', 'Accept': 'application/vnd.github.v3+json' }
-            }, (res) => {
-                let rawData = '';
-                res.on('data', chunk => rawData += chunk);
-                res.on('end', () => {
-                    try {
-                        if (res.statusCode !== 200) return reject(new Error(`GitHub API status ${res.statusCode}`));
-                        const items = JSON.parse(rawData);
-                        const list = Array.isArray(items) ? items : [items];
-                        const mp3Files = list
-                            .filter(item => item.type === 'file' && /\.(mp3|m4a|ogg|wav)$/i.test(item.name) && item.download_url)
-                            .map(item => ({
-                                title: decodeURIComponent(item.name.replace(/\.(mp3|m4a|ogg|wav)$/i, '').replace(/[-_]/g, ' ')),
-                                url: item.download_url,
-                                duration: 'HQ Direct MP3',
-                                author: `${owner}/${repo}`,
-                                isDirectMp3: true
-                            }));
-                        resolve(mp3Files);
-                    } catch (e) { reject(e); }
-                });
-            }).on('error', reject);
-        } catch (err) { reject(err); }
-    });
-}
-
-// ============================================================================
-// 1B. 24/7 SERVER-SIDE 9:00 PM IST FIRESTORE PRAYER REMINDER ENGINE
+// 1B. 24/7 SERVER-SIDE 9:00 PM IST FIRESTORE PRAYER REMINDER ENGINE (DM ONLY)
 // ============================================================================
 async function checkAndSend9PmPrayerReminders(forceManual = false) {
     if (!activeSock || !isConnected) {
@@ -1086,7 +876,7 @@ setInterval(() => {
 }, 60 * 1000);
 
 // ============================================================================
-// 2. WHATSAPP BOT CORE LOGIC
+// 2. WHATSAPP BOT CORE LOGIC (SILENT IN GROUPS — DM CONTROLS ONLY)
 // ============================================================================
 const logger = pino({ level: 'silent' });
 
@@ -1110,7 +900,7 @@ async function refreshParticipatingGroups(sock) {
 
 // Fetch the live WhatsApp Web client version to prevent 405 Connection Failure errors
 async function getLiveWhatsAppVersion() {
-    // 1. Try Baileys live WA Web fetcher first (checks isLatest because Baileys does not throw on failure)
+    // 1. Try Baileys live WA Web fetcher first
     if (typeof fetchLatestWaWebVersion === 'function') {
         try {
             const r = await fetchLatestWaWebVersion();
@@ -1163,7 +953,7 @@ async function getLiveWhatsAppVersion() {
     return fallback;
 }
 
-async function startRadioBot(forceRestart = false) {
+async function startSchedulerBot(forceRestart = false) {
     if (isConnecting && !forceRestart) return;
     isConnecting = true;
 
@@ -1181,7 +971,6 @@ async function startRadioBot(forceRestart = false) {
         restoreSessionFromEnv();
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-
         const version = await getLiveWhatsAppVersion();
 
         const sock = makeWASocket({
@@ -1199,7 +988,13 @@ async function startRadioBot(forceRestart = false) {
             keepAliveIntervalMs: 20000,
             retryRequestDelayMs: 1000,
             maxMsgRetryCount: 5,
-            getMessage: async () => ({ conversation: 'WA RadioBot' })
+            // Return the real stored message on retry, or undefined so no placeholder text is ever sent
+            getMessage: async (key) => {
+                if (key && key.id && sentMessagesStore.has(key.id)) {
+                    return sentMessagesStore.get(key.id);
+                }
+                return undefined;
+            }
         });
 
         activeSock = sock;
@@ -1249,17 +1044,17 @@ async function startRadioBot(forceRestart = false) {
                     latestPairingCode = null;
                     latestQrDataUrl = null;
                     botConnectionStatus = 'Logged out. Generating fresh QR code...';
-                    setTimeout(() => startRadioBot(false), 3000);
+                    setTimeout(() => startSchedulerBot(false), 3000);
                 } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
                     botConnectionStatus = 'Handshake complete! Finalizing login...';
-                    setTimeout(() => startRadioBot(false), 1000);
+                    setTimeout(() => startSchedulerBot(false), 1000);
                 } else if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
                     botConnectionStatus = 'Syncing with new deploy instance...';
-                    setTimeout(() => startRadioBot(false), 8000);
+                    setTimeout(() => startSchedulerBot(false), 8000);
                 } else {
                     const retryDelay = statusCode === 405 ? 6000 : 2500;
                     botConnectionStatus = `Auto-reconnecting session (Code ${statusCode || 'network'})...`;
-                    setTimeout(() => startRadioBot(false), retryDelay);
+                    setTimeout(() => startSchedulerBot(false), retryDelay);
                 }
             }
 
@@ -1269,8 +1064,8 @@ async function startRadioBot(forceRestart = false) {
                 isConnecting = false;
                 latestPairingCode = 'CONNECTED ✅';
                 latestQrDataUrl = null;
-                botConnectionStatus = 'Connected & Streaming 24/7 ✅';
-                console.log(`✅ WhatsApp Bot (+${pairingPhoneNumber}) is Connected!`);
+                botConnectionStatus = 'Connected & Scheduling 24/7 ✅';
+                console.log(`✅ WhatsApp Scheduler Bot (+${pairingPhoneNumber}) is Connected!`);
 
                 try {
                     if (typeof sock.uploadPreKeysToServerIfRequired === 'function') await sock.uploadPreKeysToServerIfRequired();
@@ -1281,12 +1076,6 @@ async function startRadioBot(forceRestart = false) {
                     }
                 } catch (e) {}
 
-                if (requestQueue.length === 0 && DEFAULT_GITHUB_REPO) {
-                    fetchGitHubRepoMp3s(DEFAULT_GITHUB_REPO)
-                        .then((tracks) => { if (tracks?.length > 0 && requestQueue.length === 0) requestQueue.push(...tracks); })
-                        .catch(() => {});
-                }
-
                 if (wsKeepAliveInterval) clearInterval(wsKeepAliveInterval);
                 wsKeepAliveInterval = setInterval(async () => {
                     if (activeSock && isConnected) {
@@ -1295,122 +1084,6 @@ async function startRadioBot(forceRestart = false) {
                 }, 45000);
             }
         });
-
-        async function broadcastNextSong(notifyJid, isSkip = false) {
-            if (autoDjTimer) { clearTimeout(autoDjTimer); autoDjTimer = null; }
-            if (currentDownloadAbort) { try { currentDownloadAbort(); } catch (e) {} currentDownloadAbort = null; }
-
-            if (isSkip && lastPlayedAudioKey && lastPlayedJid) {
-                try { await sock.sendMessage(lastPlayedJid, { delete: lastPlayedAudioKey }); lastPlayedAudioKey = null; } catch (e) {}
-            }
-
-            const destinationJid = targetGroupJid || notifyJid;
-            if (requestQueue.length === 0) {
-                nowPlaying = null;
-                latestAudioBuffer = null;
-                if (notifyJid) {
-                    await sock.sendMessage(notifyJid, {
-                        text: isSkip ? '⏭️ Skipped! 📭 Queue is now empty.' : '📭 Queue finished! Send `!add <song>` or `!sync`.'
-                    });
-                }
-                return;
-            }
-
-            const nextSong = requestQueue.shift();
-            nowPlaying = nextSong;
-            nowPlayingStartTime = Date.now();
-
-            if (notifyJid) {
-                await sock.sendMessage(notifyJid, {
-                    text: `${isSkip ? '⏭️ *Skipped to Next Track!*\n' : ''}🎧 *Now Broadcasting:* *${nextSong.title}*\n🔊 Live Radio: ${RENDER_EXTERNAL_URL}/radio`
-                });
-            }
-
-            if (targetGroupJid && notifyJid !== targetGroupJid) {
-                try {
-                    await sock.sendMessage(targetGroupJid, {
-                        text: `📻 *Now Playing:* *${nextSong.title}*\n🔊 Live Radio: ${RENDER_EXTERNAL_URL}/radio`
-                    });
-                } catch (e) {}
-            }
-
-            const tempFilePath = path.join(__dirname, `temp_${Date.now()}.mp3`);
-            let isAborted = false;
-            currentDownloadAbort = () => {
-                isAborted = true;
-                if (fs.existsSync(tempFilePath)) { try { fs.unlinkSync(tempFilePath); } catch (e) {} }
-            };
-
-            const sendAudioFileAndScheduleNext = async () => {
-                if (isAborted) return;
-                currentDownloadAbort = null;
-                try {
-                    if (!fs.existsSync(tempFilePath)) return;
-                    const audioBuffer = fs.readFileSync(tempFilePath);
-                    latestAudioBuffer = audioBuffer;
-                    nowPlayingStartTime = Date.now();
-
-                    const sentMsg = await sock.sendMessage(destinationJid, {
-                        audio: audioBuffer,
-                        mimetype: sendAsVoiceNote ? 'audio/ogg; codecs=opus' : 'audio/mpeg',
-                        ptt: sendAsVoiceNote,
-                        fileName: `${nextSong.title}.mp3`
-                    });
-
-                    if (targetGroupJid && notifyJid && notifyJid !== targetGroupJid) {
-                        await sock.sendMessage(notifyJid, {
-                            audio: audioBuffer,
-                            mimetype: sendAsVoiceNote ? 'audio/ogg; codecs=opus' : 'audio/mpeg',
-                            ptt: sendAsVoiceNote,
-                            fileName: `${nextSong.title}.mp3`
-                        });
-                    }
-                    if (sentMsg?.key) { lastPlayedAudioKey = sentMsg.key; lastPlayedJid = destinationJid; }
-                } catch (sendErr) {
-                    if (notifyJid) await sock.sendMessage(notifyJid, { text: `⚠️ Error delivering audio: ${sendErr.message}` });
-                } finally {
-                    if (fs.existsSync(tempFilePath)) { try { fs.unlinkSync(tempFilePath); } catch (e) {} }
-                }
-
-                if (autoDjEnabled && requestQueue.length > 0 && !isAborted) {
-                    if (autoDjTimer) clearTimeout(autoDjTimer);
-                    const parts = (nextSong.duration || '3:30').split(':').map(Number);
-                    const seconds = parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1]) ? (parts[0] * 60 + parts[1]) : 210;
-                    const delayMs = Math.min(Math.max(seconds * 1000, 30000), 8 * 60 * 1000);
-                    autoDjTimer = setTimeout(() => {
-                        if (autoDjEnabled && requestQueue.length > 0) broadcastNextSong(notifyJid || OWNER_NUMBER, false);
-                    }, delayMs);
-                }
-            };
-
-            try {
-                if (nextSong.isDirectMp3) {
-                    await downloadDirectMp3(nextSong.url, tempFilePath);
-                    await sendAudioFileAndScheduleNext();
-                    return;
-                }
-                const audioStream = ytdl(nextSong.url, { filter: 'audioonly', quality: 'highestaudio', highWaterMark: 1 << 25 });
-                const writeStream = fs.createWriteStream(tempFilePath);
-                currentDownloadAbort = () => {
-                    isAborted = true;
-                    try { audioStream.destroy(); } catch (e) {}
-                    try { writeStream.destroy(); } catch (e) {}
-                    if (fs.existsSync(tempFilePath)) { try { fs.unlinkSync(tempFilePath); } catch (e) {} }
-                };
-                audioStream.on('error', async (err) => {
-                    if (isAborted) return;
-                    if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-                    if (notifyJid) await sock.sendMessage(notifyJid, { text: `⚠️ Could not stream *${nextSong.title}* (${err.message}).` });
-                    if (requestQueue.length > 0) setTimeout(() => broadcastNextSong(notifyJid, false), 2000);
-                });
-                writeStream.on('finish', sendAudioFileAndScheduleNext);
-                audioStream.pipe(writeStream);
-            } catch (err) {
-                if (isAborted) return;
-                if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-                if (notifyJid) await sock.sendMessage(notifyJid, { text: `⚠️ Failed to download *${nextSong.title}*: ${err.message}` });
-            }
-        }
 
         function extractMessageText(messageObj) {
             if (!messageObj) return '';
@@ -1425,7 +1098,7 @@ async function startRadioBot(forceRestart = false) {
             return inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '';
         }
 
-        // Listen for commands (Supports both ! and . prefixes)
+        // Listen for Owner DM commands ONLY (Strictly silent in all groups)
         sock.ev.on('messages.upsert', async ({ messages }) => {
             for (const msg of messages) {
                 if (!msg || !msg.message) continue;
@@ -1433,38 +1106,16 @@ async function startRadioBot(forceRestart = false) {
                 const remoteJid = msg.key.remoteJid;
                 if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@newsletter') || remoteJid.endsWith('@broadcast')) continue;
 
+                // STRICT GROUP SILENCE: Never reply to or send anything inside any WhatsApp group.
+                // Groups ONLY receive scheduled messages from checkAndSendScheduledMessages().
+                if (remoteJid.endsWith('@g.us')) continue;
+
                 const text = extractMessageText(msg.message).trim();
                 if (!text) continue;
 
-                const isGroup = remoteJid.endsWith('@g.us');
-                const isLid = remoteJid.endsWith('@lid') || (msg.key.participant && msg.key.participant.endsWith('@lid'));
-                const rawSender = isGroup ? (msg.key.participant || '') : remoteJid;
-                const senderAlt = msg.key.participantAlt || msg.key.remoteJidAlt || '';
-
-                if (msg.key.fromMe && /^(📻|🎧|⏭️|⏹️|✅|📭|⚠️|🛡️|🔓|🎙️|🗑️|⬆️|🔎|🔄|❌|📋|⏰|📅|🌙|🤖)/.test(text)) {
+                // Ignore bot's own formatted replies to prevent loops
+                if (msg.key.fromMe && /^(✅|📭|⚠️|🔓|🗑️|❌|📋|⏰|📅|🌙|🤖)/.test(text)) {
                     continue;
-                }
-
-                // Anti-Link & Anti-NSFW Guard (only in bound group)
-                const waInviteRegex = /(https?:\/\/)?(www\.)?(chat\.whatsapp\.com|whatsapp\.com\/channel|wa\.me\/joinchat)\/[A-Za-z0-9_-]+/i;
-                const adultContentRegex = /\b(porn|pornhub|xvideos|xnxx|xhamster|redtube|youporn|spankbang|brazzers|onlyfans|nsfw|xxx|sexvideo|nude|nudes|chaturbate|stripchat|erotic|camgirl|hentai)\b|(https?:\/\/[^\s]*(xxx|porn|sex|nsfw|xvideos|xnxx|pornhub|xhamster)[^\s]*)/i;
-
-                if (isGroup && antiLinkEnabled && targetGroupJid && remoteJid === targetGroupJid) {
-                    const isWaLink = waInviteRegex.test(text);
-                    const isAdultContent = adultContentRegex.test(text);
-                    if (isWaLink || isAdultContent) {
-                        const isSenderOwner = msg.key.fromMe || rawSender.includes(RAW_OWNER) || senderAlt.includes(RAW_OWNER);
-                        if (!isSenderOwner) {
-                            const violationType = isAdultContent
-                                ? '🔞 *Anti-NSFW Guard:* Adult/explicit links and messages are strictly prohibited in this group!'
-                                : '🚫 *Anti-Link Protection:* WhatsApp group/channel invite links are not allowed in this group!';
-                            try {
-                                await sock.sendMessage(remoteJid, { delete: msg.key });
-                                await sock.sendMessage(remoteJid, { text: violationType, mentions: rawSender ? [rawSender] : [] });
-                            } catch (delErr) {}
-                            continue;
-                        }
-                    }
                 }
 
                 if (!text.startsWith('!') && !text.startsWith('.')) continue;
@@ -1476,26 +1127,27 @@ async function startRadioBot(forceRestart = false) {
                 const cmd = '!' + args.shift().toLowerCase();
                 const query = args.join(' ').trim();
 
+                const isLid = remoteJid.endsWith('@lid');
+                const senderAlt = msg.key.remoteJidAlt || '';
                 const isOwner =
                     msg.key.fromMe ||
-                    rawSender.includes(RAW_OWNER) ||
                     remoteJid.includes(RAW_OWNER) ||
                     senderAlt.includes(RAW_OWNER) ||
-                    (!isGroup && isLid) ||
-                    !isGroup;
+                    isLid;
+
+                if (!isOwner) continue;
 
                 try {
-                    // 0. MENU / STATUS
+                    // 0. MENU / STATUS (DM ONLY)
                     if (cmd === '!alive' || cmd === '!ping' || cmd === '!help' || cmd === '!menu' || cmd === '!msnu' || cmd === '!start') {
                         const boundDisplay = targetGroupJid
                             ? `${targetGroupName ? targetGroupName + ' ' : ''}(${targetGroupJid})`
                             : 'Not bound yet (Send .groups in DM)';
                         await sock.sendMessage(remoteJid, {
-                            text: `📻 *WA Bot v3.5 (Radio + Scheduler + Prayer Bot) ONLINE!* ✅\n\n` +
-                                  `📌 *Bound Group:* ${boundDisplay}\n` +
-                                  `⏰ *Auto-Scheduled Messages:* ${scheduledMessages.length}\n` +
-                                  `🛡️ *Anti-Link Guard:* ${antiLinkEnabled ? 'ON ✅' : 'OFF ❌'}\n` +
-                                  `🎵 *Songs in Queue:* ${requestQueue.length}\n\n` +
+                            text: `⏰ *WA Auto-Scheduler Bot v4.0 ONLINE!* ✅\n\n` +
+                                  `📌 *Connected Group:* ${boundDisplay}\n` +
+                                  `📅 *Auto-Scheduled Messages:* ${scheduledMessages.length}\n` +
+                                  `🔇 *Group Mode:* Scheduled Messages ONLY (No Radio / No Replies)\n\n` +
                                   `*📌 Bind Group from DM:*\n` +
                                   `• \`.groups\` (List all bot groups with numbers)\n` +
                                   `• \`.bind <number>\` (Bind group from DM, e.g. \`.bind 1\`)\n` +
@@ -1509,15 +1161,14 @@ async function startRadioBot(forceRestart = false) {
                                   `• \`.schedules\` (View all scheduled messages)\n` +
                                   `• \`.delschedule <number>\` (Delete a schedule)\n` +
                                   `• \`.testschedule <number>\` (Test send a schedule now)\n\n` +
-                                  `*🌙 Prayer & 🎵 Radio Commands:*\n` +
-                                  `• \`.remind\` | \`.antilink\` | \`.sync\` | \`.add\` | \`.play\` | \`.skip\` | \`.stop\` | \`.list\``
+                                  `*🌙 Prayer Reminder:*\n` +
+                                  `• \`.remind\` (Run 9:00 PM student DM reminder check)`
                         }, { quoted: msg });
                         continue;
                     }
 
                     // 1. LIST ALL GROUPS (FOR DM BINDING)
                     if (cmd === '!groups' || cmd === '!listgroups') {
-                        if (!isOwner) continue;
                         const groups = await refreshParticipatingGroups(sock);
                         if (groups.length === 0) {
                             await sock.sendMessage(remoteJid, { text: '📭 The bot is not in any WhatsApp groups yet. Add the bot to a group first.' }, { quoted: msg });
@@ -1534,25 +1185,8 @@ async function startRadioBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 2. BIND GROUP (WORKS IN BOTH DM AND INSIDE A GROUP!)
+                    // 2. BIND GROUP FROM DM (Never sends any confirmation message to the group)
                     if (cmd === '!bind') {
-                        if (!isOwner) continue;
-
-                        // Case A: Sent inside a Group with no argument -> bind this group
-                        if (isGroup && !query) {
-                            let grpName = '';
-                            try {
-                                const meta = await sock.groupMetadata(remoteJid);
-                                grpName = meta?.subject || '';
-                            } catch (e) {}
-                            saveBoundGroupJid(remoteJid, grpName);
-                            await sock.sendMessage(remoteJid, {
-                                text: `📻 *Group Bound Successfully!* ✅\n📌 *Group:* ${grpName || remoteJid}\n\nScheduled messages, Radio, and Anti-Link will now work for this group.`
-                            }, { quoted: msg });
-                            continue;
-                        }
-
-                        // Case B: Sent in DM (or with argument) -> bind by number, JID, or group name
                         if (!query) {
                             const groups = await refreshParticipatingGroups(sock);
                             if (groups.length === 0) {
@@ -1575,12 +1209,11 @@ async function startRadioBot(forceRestart = false) {
                             } catch (e) {}
                             saveBoundGroupJid(query, grpName);
                             await sock.sendMessage(remoteJid, {
-                                text: `✅ *Bound Group via DM!*\n📌 *Group:* ${grpName || query}\n🆔 \`${query}\`\n\nNow you can set automatic messages with \`.schedule daily 08:00 Your message\``
+                                text: `✅ *Bound Group via DM!*\n📌 *Group:* ${grpName || query}\n🆔 \`${query}\`\n\nOnly scheduled messages will be sent to this group. Set one with \`.schedule daily 08:00 Your message\``
                             }, { quoted: msg });
                             continue;
                         }
 
-                        // Refresh groups if cache is empty
                         if (cachedGroupsList.length === 0) {
                             await refreshParticipatingGroups(sock);
                         }
@@ -1592,7 +1225,6 @@ async function startRadioBot(forceRestart = false) {
                                 selectedGroup = cachedGroupsList[idx];
                             }
                         } else {
-                            // Search by partial group name
                             const qLower = query.toLowerCase();
                             selectedGroup = cachedGroupsList.find(g => g.subject.toLowerCase().includes(qLower));
                         }
@@ -1606,23 +1238,27 @@ async function startRadioBot(forceRestart = false) {
 
                         saveBoundGroupJid(selectedGroup.id, selectedGroup.subject);
                         await sock.sendMessage(remoteJid, {
-                            text: `✅ *Bound Group Successfully from DM!*\n\n📌 *Group Name:* ${selectedGroup.subject}\n🆔 *Group ID:* \`${selectedGroup.id}\`\n\n_(Saved permanently to Firebase! Now send \`.schedule daily 07:00 Assalamu Alaikum\` to schedule auto-messages.)_`
+                            text: `✅ *Bound Group Successfully from DM!*\n\n📌 *Group Name:* ${selectedGroup.subject}\n🆔 *Group ID:* \`${selectedGroup.id}\`\n\n_(Saved permanently to Firebase! Only scheduled messages will be sent to this group.)_`
                         }, { quoted: msg });
                         continue;
                     }
 
-                    // 3. ADD AUTOMATIC SCHEDULED MESSAGE (.schedule / .setmsg / .addmsg)
-                    if (cmd === '!schedule' || cmd === '!setmsg' || cmd === '!addmsg') {
-                        if (!isOwner) continue;
+                    // 3. UNBIND GROUP
+                    if (cmd === '!unbind') {
+                        saveBoundGroupJid(null, '');
+                        await sock.sendMessage(remoteJid, { text: `🔓 Unbound group!` }, { quoted: msg });
+                        continue;
+                    }
 
-                        if (!targetGroupJid && !isGroup) {
+                    // 4. ADD AUTOMATIC SCHEDULED MESSAGE (.schedule / .setmsg / .addmsg)
+                    if (cmd === '!schedule' || cmd === '!setmsg' || cmd === '!addmsg') {
+                        if (!targetGroupJid) {
                             await sock.sendMessage(remoteJid, {
                                 text: `⚠️ *No Group Bound Yet!*\nFirst run \`.groups\` and \`.bind <number>\` in DM to choose which group should receive the scheduled message.`
                             }, { quoted: msg });
                             continue;
                         }
 
-                        // Syntax: .schedule <days> <time> <message...>
                         if (args.length < 3) {
                             await sock.sendMessage(remoteJid, {
                                 text: `⚠️ *Usage:* \`.schedule <days> <time> <message>\`\n\n` +
@@ -1655,8 +1291,8 @@ async function startRadioBot(forceRestart = false) {
                             continue;
                         }
 
-                        const destJid = isGroup ? remoteJid : targetGroupJid;
-                        const destName = isGroup ? 'This Group' : (targetGroupName || targetGroupJid);
+                        const destJid = targetGroupJid;
+                        const destName = targetGroupName || targetGroupJid;
 
                         const newSchedule = {
                             id: 'SCH_' + Date.now(),
@@ -1687,9 +1323,8 @@ async function startRadioBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 4. LIST SCHEDULED MESSAGES (.schedules / .listmsg / .msgs)
+                    // 5. LIST SCHEDULED MESSAGES (.schedules / .listmsg / .msgs)
                     if (cmd === '!schedules' || cmd === '!listmsg' || cmd === '!msgs') {
-                        if (!isOwner) continue;
                         if (scheduledMessages.length === 0) {
                             await sock.sendMessage(remoteJid, {
                                 text: `📭 *No scheduled messages set yet.*\nUse \`.schedule daily 07:00 Assalamu Alaikum!\` to add one.`
@@ -1710,9 +1345,8 @@ async function startRadioBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 5. DELETE SCHEDULED MESSAGE (.delschedule / .delmsg / .removemsg)
+                    // 6. DELETE SCHEDULED MESSAGE (.delschedule / .delmsg / .removemsg)
                     if (cmd === '!delschedule' || cmd === '!delmsg' || cmd === '!removemsg') {
-                        if (!isOwner) continue;
                         const idx = parseInt(query, 10) - 1;
                         if (isNaN(idx) || idx < 0 || idx >= scheduledMessages.length) {
                             await sock.sendMessage(remoteJid, { text: '⚠️ Invalid schedule number. Send `.schedules` first to check numbers.' }, { quoted: msg });
@@ -1726,9 +1360,8 @@ async function startRadioBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 6. TEST SCHEDULED MESSAGE IMMEDIATELY (.testschedule / .testmsg)
+                    // 7. TEST SCHEDULED MESSAGE IMMEDIATELY (.testschedule / .testmsg)
                     if (cmd === '!testschedule' || cmd === '!testmsg') {
-                        if (!isOwner) continue;
                         const idx = parseInt(query, 10) - 1;
                         if (isNaN(idx) || idx < 0 || idx >= scheduledMessages.length) {
                             await sock.sendMessage(remoteJid, { text: '⚠️ Invalid schedule number. Send `.schedules` first.' }, { quoted: msg });
@@ -1740,14 +1373,15 @@ async function startRadioBot(forceRestart = false) {
                             await sock.sendMessage(remoteJid, { text: '❌ No target group set for this schedule.' }, { quoted: msg });
                             continue;
                         }
-                        await sock.sendMessage(dest, { text: sched.message });
+                        const sentMsg = await sock.sendMessage(dest, { text: sched.message });
+                        rememberSentMessage(sentMsg, sched.message);
                         await sock.sendMessage(remoteJid, {
                             text: `✅ *Test Sent!* Delivered schedule #${idx + 1} to *${sched.targetName || dest}*.`
                         }, { quoted: msg });
                         continue;
                     }
 
-                    // 7. 9:00 PM PRAYER REMINDER TRIGGER
+                    // 8. 9:00 PM PRAYER REMINDER TRIGGER (Individual DMs only)
                     if (cmd === '!remind' || cmd === '!9pm' || cmd === '!reminders') {
                         await sock.sendMessage(remoteJid, {
                             text: `🌙 *Checking HIM Pullanithazham Student Prayer Portal (${FIREBASE_PROJECT_ID})* for unmarked prayers today...`
@@ -1759,133 +1393,7 @@ async function startRadioBot(forceRestart = false) {
                         continue;
                     }
 
-                    if (cmd === '!antilink') {
-                        antiLinkEnabled = !antiLinkEnabled;
-                        await sock.sendMessage(remoteJid, {
-                            text: `🛡️ *Anti-Link & Anti-NSFW Protection:* ${antiLinkEnabled ? '✅ ENABLED' : '⏸️ DISABLED'}`
-                        }, { quoted: msg });
-                        continue;
-                    }
-
-                    if (cmd === '!unbind') {
-                        saveBoundGroupJid(null, '');
-                        await sock.sendMessage(remoteJid, { text: `🔓 Unbound group!` }, { quoted: msg });
-                        continue;
-                    }
-
-                    if (cmd === '!vn' || cmd === '!ptt') {
-                        sendAsVoiceNote = !sendAsVoiceNote;
-                        await sock.sendMessage(remoteJid, {
-                            text: `🎙️ *Audio Format:* ${sendAsVoiceNote ? '✅ Voice Note (PTT)' : '🎵 Stereo MP3'}`
-                        }, { quoted: msg });
-                        continue;
-                    }
-
-                    if (!isOwner) continue;
-
-                    // RADIO COMMANDS
-                    if (cmd === '!repo' || cmd === '!sync' || cmd === '!github') {
-                        const targetRepoUrl = query || DEFAULT_GITHUB_REPO;
-                        await sock.sendMessage(remoteJid, { text: `🔄 Scanning GitHub repo for \`.mp3\` tracks...` }, { quoted: msg });
-                        try {
-                            const mp3Tracks = await fetchGitHubRepoMp3s(targetRepoUrl);
-                            if (mp3Tracks.length === 0) {
-                                await sock.sendMessage(remoteJid, { text: `📭 No \`.mp3\` files found in *${targetRepoUrl}*.` }, { quoted: msg });
-                                continue;
-                            }
-                            requestQueue.push(...mp3Tracks);
-                            const previewList = mp3Tracks.slice(0, 10).map((t, i) => `${i + 1}. 🎵 ${t.title}`).join('\n');
-                            await sock.sendMessage(remoteJid, {
-                                text: `✅ *Synced ${mp3Tracks.length} MP3 Song(s)!*\n\n${previewList}\n\n_Type !play to start broadcasting._`
-                            }, { quoted: msg });
-                        } catch (repoErr) {
-                            await sock.sendMessage(remoteJid, { text: `❌ GitHub error: ${repoErr.message}` }, { quoted: msg });
-                        }
-                        continue;
-                    }
-
-                    if (cmd === '!add') {
-                        if (!query) {
-                            await sock.sendMessage(remoteJid, { text: '⚠️ Usage: `!add <song name or .mp3 url>`' }, { quoted: msg });
-                            continue;
-                        }
-                        if (/^https?:\/\/(www\.)?github\.com\/[^/]+\/[^/]+(\/tree\/.*)?$/i.test(query) && !/\.(mp3|m4a|ogg|wav)(\?.*)?$/i.test(query)) {
-                            const mp3Tracks = await fetchGitHubRepoMp3s(query);
-                            if (mp3Tracks.length === 0) { await sock.sendMessage(remoteJid, { text: '📭 No `.mp3` files found.' }, { quoted: msg }); continue; }
-                            requestQueue.push(...mp3Tracks);
-                            await sock.sendMessage(remoteJid, { text: `✅ Added ${mp3Tracks.length} MP3 track(s)!` }, { quoted: msg });
-                            continue;
-                        }
-                        const normalizedUrl = normalizeGitHubMp3Url(query);
-                        if (/^https?:\/\/.+\.(mp3|m4a|ogg|wav)(\?.*)?$/i.test(normalizedUrl) || normalizedUrl.includes('raw.githubusercontent.com')) {
-                            const rawFileName = normalizedUrl.split('/').pop().split('?')[0];
-                            const cleanTitle = decodeURIComponent(rawFileName.replace(/\.(mp3|m4a|ogg|wav)$/i, '').replace(/[-_]/g, ' ')) || 'GitHub MP3 Track';
-                            requestQueue.push({ title: cleanTitle, url: normalizedUrl, duration: 'Direct MP3', isDirectMp3: true });
-                            await sock.sendMessage(remoteJid, { text: `✅ *Added MP3 (#${requestQueue.length}):* ${cleanTitle}` }, { quoted: msg });
-                            continue;
-                        }
-                        await sock.sendMessage(remoteJid, { text: `🔎 Searching: *${query}*...` }, { quoted: msg });
-                        const searchResult = await yts(query);
-                        const video = searchResult.videos && searchResult.videos[0];
-                        if (!video) { await sock.sendMessage(remoteJid, { text: '❌ Song not found.' }, { quoted: msg }); continue; }
-                        requestQueue.push({ title: video.title, url: video.url, duration: video.timestamp || '3:30' });
-                        await sock.sendMessage(remoteJid, { text: `✅ *Added (#${requestQueue.length}):* ${video.title} (${video.timestamp || '3:30'})` }, { quoted: msg });
-                    }
-                    else if (cmd === '!list' || cmd === '!queue') {
-                        if (requestQueue.length === 0) {
-                            await sock.sendMessage(remoteJid, { text: `📭 Queue is empty. Use \`!add <song>\` or \`!sync\`.` }, { quoted: msg });
-                            continue;
-                        }
-                        const listString = requestQueue.map((s, idx) => `*${idx + 1}.* 🎵 ${s.title} (${s.duration})`).join('\n');
-                        await sock.sendMessage(remoteJid, { text: `📻 *Request List:*\n\n${listString}` }, { quoted: msg });
-                    }
-                    else if (cmd === '!remove') {
-                        const index = parseInt(query, 10) - 1;
-                        if (isNaN(index) || index < 0 || index >= requestQueue.length) {
-                            await sock.sendMessage(remoteJid, { text: '⚠️ Invalid song number.' }, { quoted: msg });
-                            continue;
-                        }
-                        const removed = requestQueue.splice(index, 1)[0];
-                        await sock.sendMessage(remoteJid, { text: `🗑️ Removed *${removed.title}*.` }, { quoted: msg });
-                    }
-                    else if (cmd === '!top') {
-                        const index = parseInt(query, 10) - 1;
-                        if (isNaN(index) || index <= 0 || index >= requestQueue.length) {
-                            await sock.sendMessage(remoteJid, { text: '⚠️ Enter a valid song number (2 or higher).' }, { quoted: msg });
-                            continue;
-                        }
-                        const [promoted] = requestQueue.splice(index, 1);
-                        requestQueue.unshift(promoted);
-                        await sock.sendMessage(remoteJid, { text: `⬆️ Moved *${promoted.title}* to #1!` }, { quoted: msg });
-                    }
-                    else if (cmd === '!autodj') {
-                        autoDjEnabled = !autoDjEnabled;
-                        await sock.sendMessage(remoteJid, { text: `📻 *Auto-DJ:* ${autoDjEnabled ? '✅ ON' : '⏸️ OFF'}` }, { quoted: msg });
-                    }
-                    else if (cmd === '!skip' || cmd === '!next') {
-                        await broadcastNextSong(remoteJid, true);
-                    }
-                    else if (cmd === '!stop') {
-                        if (autoDjTimer) { clearTimeout(autoDjTimer); autoDjTimer = null; }
-                        if (currentDownloadAbort) { try { currentDownloadAbort(); } catch (e) {} currentDownloadAbort = null; }
-                        if (lastPlayedAudioKey && lastPlayedJid) {
-                            try { await sock.sendMessage(lastPlayedJid, { delete: lastPlayedAudioKey }); lastPlayedAudioKey = null; } catch (e) {}
-                        }
-                        nowPlaying = null;
-                        await sock.sendMessage(remoteJid, { text: `⏹️ Playback stopped.` }, { quoted: msg });
-                    }
-                    else if (cmd === '!play' || cmd === '!playnext') {
-                        if (requestQueue.length === 0 && DEFAULT_GITHUB_REPO) {
-                            try {
-                                const autoTracks = await fetchGitHubRepoMp3s(DEFAULT_GITHUB_REPO);
-                                if (autoTracks.length > 0) requestQueue.push(...autoTracks);
-                            } catch (e) {}
-                        }
-                        await broadcastNextSong(remoteJid, false);
-                    }
-                    else {
-                        await sock.sendMessage(remoteJid, { text: `🤖 Unknown command \`${text}\`. Type \`.menu\` to see all commands.` }, { quoted: msg });
-                    }
+                    await sock.sendMessage(remoteJid, { text: `🤖 Unknown command \`${text}\`. Type \`.menu\` to see scheduler commands.` }, { quoted: msg });
                 } catch (err) {
                     console.error('Bot Command Error:', err);
                     await sock.sendMessage(remoteJid, { text: '⚠️ Error: ' + err.message });
@@ -1894,7 +1402,7 @@ async function startRadioBot(forceRestart = false) {
         });
     } catch (initErr) {
         isConnecting = false;
-        setTimeout(() => startRadioBot(false), 5000);
+        setTimeout(() => startSchedulerBot(false), 5000);
     }
 }
 
@@ -1912,4 +1420,4 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('uncaughtException', (err) => console.error('Caught exception:', err.message));
 process.on('unhandledRejection', (reason) => console.error('Unhandled rejection:', reason));
 
-startRadioBot(false);
+startSchedulerBot(false);
