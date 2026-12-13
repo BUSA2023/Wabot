@@ -1,12 +1,21 @@
 /**
  * ============================================================================
- * WHATSAPP AUTO-SCHEDULER & PRAYER REMINDER BOT (v4.0)
+ * WHATSAPP AUTO-SCHEDULER & PRAYER REMINDER BOT (v4.1)
  * ============================================================================
  * Strict Group Policy:
  * - In the connected/bound WhatsApp group, ONLY scheduled messages are sent.
- * - All RadioBot, song streaming, anti-link, and group command replies have
- *   been completely removed.
  * - Manage groups and schedules privately via Owner DM (.groups, .bind, .schedule).
+ *
+ * v4.1 Fixes:
+ * - Normalizes Indian phone numbers (strips spaces, +, leading 0s, adds 91).
+ * - Resolves valid WhatsApp JIDs via sock.onWhatsApp() with caching to avoid
+ *   400 bad-request errors on unverified/LID-migrated numbers.
+ * - Serializes all outgoing DM reminders through a safe queue with pacing.
+ * - Adds server-side loop/spam protection on /send-reminder so a stuck
+ *   frontend timer cannot hammer WhatsApp or get the bot number banned.
+ * - Deduplicates students & phones in 9:00 PM Firestore checks (handles
+ *   duplicate classes safely).
+ * - Includes lid-mapping-* files in SESSION_DATA backups for Baileys LID support.
  *
  * Pre-Configured Numbers & Live Render Server:
  * - Live URL:     https://wabot-cuf9.onrender.com
@@ -31,6 +40,12 @@ const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+
+// Read installed Baileys version for diagnostics
+let INSTALLED_BAILEYS_VERSION = 'unknown';
+try {
+    INSTALLED_BAILEYS_VERSION = require('@whiskeysockets/baileys/package.json').version;
+} catch (e) {}
 
 // ============================================================================
 // CONFIGURATION
@@ -69,9 +84,9 @@ let cachedGroupsList = []; // Stores numbered groups list for DM .bind <number>
 let scheduledMessages = []; // Stores automatic scheduled messages
 let isCheckingSchedules = false;
 let wsKeepAliveInterval = null;
+let activeWaWebVersion = [];
 
-// Stores recently sent messages by ID so WhatsApp retry receipts resend the real
-// scheduled message instead of a placeholder string like "WA RadioBot".
+// Stores recently sent messages by ID so WhatsApp retry receipts resend the real message
 const sentMessagesStore = new Map();
 function rememberSentMessage(sentMsg, text) {
     const msgId = sentMsg?.key?.id;
@@ -95,6 +110,128 @@ let latestQrDataUrl = null;
 let botConnectionStatus = 'Initializing WhatsApp Socket...';
 let lastPairRequestTime = 0;
 let ignoreEnvSession = false; // Prevents old Render SESSION_DATA from blocking fresh QR/Pairing
+
+// ============================================================================
+// PHONE NORMALIZATION, JID RESOLUTION, QUEUE & LOOP PROTECTION
+// ============================================================================
+
+/**
+ * Normalizes a raw phone number into WhatsApp digits-only format (defaulting to India 91).
+ * Handles spaces, dashes, +, and leading 0s (e.g. "097469 50012" -> "919746950012").
+ */
+function normalizeWhatsAppPhone(rawPhone) {
+    let digits = String(rawPhone || '').replace(/[^0-9]/g, '');
+    // Strip leading zeros (e.g., 09876543210 -> 9876543210)
+    digits = digits.replace(/^0+/, '');
+    if (digits.length === 10) {
+        return '91' + digits;
+    }
+    return digits;
+}
+
+// Cache onWhatsApp() JID lookups for 6 hours to avoid excessive usync queries
+const jidCache = new Map();
+const JID_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Resolves a phone number to its verified WhatsApp JID using sock.onWhatsApp().
+ * Falls back to <phone>@s.whatsapp.net only if onWhatsApp is unavailable.
+ */
+async function resolveWhatsAppJid(sock, cleanPhone) {
+    const cached = jidCache.get(cleanPhone);
+    if (cached && (Date.now() - cached.ts) < JID_CACHE_TTL_MS) {
+        return cached;
+    }
+
+    if (typeof sock.onWhatsApp === 'function') {
+        try {
+            const results = await sock.onWhatsApp(cleanPhone);
+            const match = Array.isArray(results) ? results[0] : null;
+            if (!match || !match.exists) {
+                const entry = { exists: false, jid: null, ts: Date.now() };
+                jidCache.set(cleanPhone, entry);
+                return entry;
+            }
+            const entry = {
+                exists: true,
+                jid: match.jid || `${cleanPhone}@s.whatsapp.net`,
+                lid: match.lid || null,
+                ts: Date.now()
+            };
+            jidCache.set(cleanPhone, entry);
+            return entry;
+        } catch (lookupErr) {
+            // Log lookup failure and fall back to standard JID so caller sees real send error
+            console.warn(`⚠️ onWhatsApp lookup failed for +${cleanPhone}:`, lookupErr.message);
+        }
+    }
+
+    return { exists: true, jid: `${cleanPhone}@s.whatsapp.net`, lid: null, ts: Date.now() };
+}
+
+// Serialized send queue so concurrent /send-reminder calls never collide on the socket
+let sendQueueChain = Promise.resolve();
+function enqueueWhatsAppSend(taskFn) {
+    const next = sendQueueChain.then(async () => {
+        try {
+            return await taskFn();
+        } finally {
+            // Pace outgoing messages safely (1.1s gap) to avoid WhatsApp rate limits
+            await delay(1100);
+        }
+    });
+    sendQueueChain = next.catch(() => {});
+    return next;
+}
+
+// Server-side anti-loop protection for /send-reminder
+// Prevents a looping frontend from sending the exact same reminder every few seconds
+const recentSentCache = new Map(); // key: cleanPhone -> { ts, status, error }
+const SUCCESS_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes cooldown after a successful send to same phone
+const FAILURE_COOLDOWN_MS = 30 * 1000;     // 30 seconds cooldown after a failure to stop 8s infinite loops
+
+/**
+ * Safely sends a WhatsApp DM to a phone number with JID resolution & retry storage.
+ */
+async function sendWhatsAppDM(rawPhone, messageText, label = 'Student') {
+    if (!activeSock || !isConnected) {
+        throw new Error('WhatsApp Bot is not connected yet');
+    }
+
+    const cleanPhone = normalizeWhatsAppPhone(rawPhone);
+    if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 15) {
+        throw new Error(`Invalid phone number: ${rawPhone}`);
+    }
+
+    return enqueueWhatsAppSend(async () => {
+        const resolved = await resolveWhatsAppJid(activeSock, cleanPhone);
+        if (!resolved.exists || !resolved.jid) {
+            throw new Error(`Number +${cleanPhone} is not registered on WhatsApp`);
+        }
+
+        try {
+            const sentMsg = await activeSock.sendMessage(resolved.jid, { text: messageText });
+            rememberSentMessage(sentMsg, messageText);
+            return { sentMsg, cleanPhone, jid: resolved.jid };
+        } catch (sendErr) {
+            const errMsg = sendErr?.message || String(sendErr);
+            const statusCode = sendErr?.output?.statusCode || sendErr?.data || '';
+            console.error(
+                `❌ [Send DM Failed] ${label} (+${cleanPhone} -> ${resolved.jid}) | ` +
+                `Error: ${errMsg} (code=${statusCode}) | Baileys=${INSTALLED_BAILEYS_VERSION} | WAWeb=${activeWaWebVersion.join('.')}`
+            );
+
+            // If Baileys threw 400 bad-request, provide an actionable diagnostic message
+            if (errMsg.includes('bad-request') || statusCode === 400) {
+                throw new Error(
+                    `WhatsApp bad-request (400) for +${cleanPhone}. ` +
+                    `Update @whiskeysockets/baileys in package.json to latest and visit /reset to relink if this persists.`
+                );
+            }
+            throw sendErr;
+        }
+    });
+}
 
 // ============================================================================
 // HTTP JSON & FIREBASE PERSISTENCE HELPERS (SURVIVES RENDER RESTARTS)
@@ -151,7 +288,6 @@ async function persistBotConfigToCloud() {
 
 // Load bound group + scheduled messages from local files first, then Firebase Firestore
 async function loadBotConfigFromDiskAndCloud() {
-    // 1. Load local fallback
     try {
         if (process.env.TARGET_GROUP_JID) {
             targetGroupJid = process.env.TARGET_GROUP_JID.trim();
@@ -168,7 +304,6 @@ async function loadBotConfigFromDiskAndCloud() {
         }
     } catch (e) {}
 
-    // 2. Load persistent config from Firestore (overrides empty local state after Render restart)
     try {
         const res = await fetchJsonUrl(getBotConfigFirestoreUrl());
         if (res.statusCode === 200 && res.data && res.data.fields) {
@@ -201,6 +336,7 @@ loadBotConfigFromDiskAndCloud();
 // Safely wipe auth folder ONLY on explicit reset or LoggedOut (401)
 function clearAuthFolder() {
     try {
+        jidCache.clear();
         if (fs.existsSync(AUTH_DIR)) {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
             console.log('🧹 Cleared old auth_info_baileys session folder.');
@@ -240,7 +376,7 @@ function restoreSessionFromEnv() {
     return false;
 }
 
-// Export creds.json + pre-keys as a Base64 bundle so Signal decryption never stalls after redeploy
+// Export creds.json + pre-keys + app-state + lid-mapping as a Base64 bundle
 function getSessionBackupString() {
     try {
         const credsPath = path.join(AUTH_DIR, 'creds.json');
@@ -248,7 +384,12 @@ function getSessionBackupString() {
             const allFiles = fs.readdirSync(AUTH_DIR);
             const filesMap = {};
             for (const file of allFiles) {
-                if (file === 'creds.json' || file.startsWith('pre-key-') || file.startsWith('app-state-sync-key-')) {
+                if (
+                    file === 'creds.json' ||
+                    file.startsWith('pre-key-') ||
+                    file.startsWith('app-state-sync-key-') ||
+                    file.startsWith('lid-mapping-')
+                ) {
                     const fullPath = path.join(AUTH_DIR, file);
                     if (fs.statSync(fullPath).isFile()) {
                         filesMap[file] = fs.readFileSync(fullPath, 'utf-8');
@@ -276,7 +417,6 @@ const DAY_ALIASES = {
     saturday: 'sat', sat: 'sat'
 };
 
-// Parse days string: "daily", "mon", "mon,wed,fri", or specific date "2026-12-05"
 function parseScheduleDays(rawDays) {
     const clean = String(rawDays || '').trim().toLowerCase();
     if (!clean) return null;
@@ -285,7 +425,6 @@ function parseScheduleDays(rawDays) {
         return { type: 'days', days: [...VALID_WEEKDAYS], label: 'Daily' };
     }
 
-    // Specific date YYYY-MM-DD
     if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
         return { type: 'date', date: clean, label: clean };
     }
@@ -306,7 +445,6 @@ function parseScheduleDays(rawDays) {
     };
 }
 
-// Parse time string: "21:00", "07:30", "9:00pm", "7:30am", "9pm"
 function parseScheduleTime(rawTime) {
     const clean = String(rawTime || '').trim().toLowerCase();
     const match = clean.match(/^(\d{1,2})(?::(\d{2}))?(am|pm)?$/);
@@ -350,15 +488,13 @@ function getKeralaISTNow() {
     const minute = parseInt(map.minute, 10);
     const dateStr = `${map.year}-${map.month}-${map.day}`;
     const hhmm = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-    const weekday = (map.weekday || '').toLowerCase().slice(0, 3); // sun, mon, tue...
+    const weekday = (map.weekday || '').toLowerCase().slice(0, 3);
     const period = hour >= 12 ? 'PM' : 'AM';
     const hr12 = hour % 12 === 0 ? 12 : hour % 12;
     const timeLabel = `${hr12}:${String(minute).padStart(2, '0')} ${period}`;
     return { dateStr, hour, minute, hhmm, weekday, timeLabel };
 }
 
-// Check every 30 seconds if any scheduled message matches current Kerala IST day & time
-// NOTE: This is the ONLY automatic feature that sends messages to the connected group.
 async function checkAndSendScheduledMessages() {
     if (!activeSock || !isConnected || isCheckingSchedules || scheduledMessages.length === 0) return;
     isCheckingSchedules = true;
@@ -385,7 +521,6 @@ async function checkAndSendScheduledMessages() {
                 const sentMsg = await activeSock.sendMessage(destination, { text: sched.message });
                 rememberSentMessage(sentMsg, sched.message);
                 sched.lastSentKey = runKey;
-                // Disable one-time date schedules automatically after sending
                 if (sched.dayType === 'date') sched.enabled = false;
                 updatedAny = true;
                 console.log(`⏰ [Auto-Scheduler] Sent scheduled message to ${sched.targetName || destination} at ${ist.timeLabel} IST`);
@@ -438,27 +573,59 @@ app.post('/send-reminder', async (req, res) => {
             }
         }
 
-        const rawPhone = String(req.body.phone || req.body.to || req.body.chatId || '').replace(/[^0-9]/g, '');
+        const rawPhone = req.body.phone || req.body.to || req.body.chatId || '';
         const messageText = String(req.body.message || req.body.body || req.body.text || '').trim();
+        const studentName = String(req.body.studentName || 'Student').trim();
+        const forceSend = req.body.force === true;
 
-        if (!rawPhone || rawPhone.length < 10 || !messageText) {
+        const cleanPhone = normalizeWhatsAppPhone(rawPhone);
+        if (!cleanPhone || cleanPhone.length < 10 || !messageText) {
             return res.status(400).json({ ok: false, error: 'Missing valid phone number or message text' });
         }
 
-        const formattedPhone = rawPhone.length === 10 ? '91' + rawPhone : rawPhone;
-        const targetJid = `${formattedPhone}@s.whatsapp.net`;
+        // Anti-loop cooldown check (protects against stuck 8-second frontend retry loops)
+        if (!forceSend) {
+            const recent = recentSentCache.get(cleanPhone);
+            if (recent) {
+                const age = Date.now() - recent.ts;
+                if (recent.status === 'ok' && age < SUCCESS_COOLDOWN_MS) {
+                    return res.status(200).json({
+                        ok: true,
+                        skipped: true,
+                        note: 'Already sent to this number recently (anti-duplicate guard)',
+                        to: cleanPhone
+                    });
+                }
+                if (recent.status === 'error' && age < FAILURE_COOLDOWN_MS) {
+                    return res.status(429).json({
+                        ok: false,
+                        error: `Cooldown active (${Math.ceil((FAILURE_COOLDOWN_MS - age) / 1000)}s) after previous error: ${recent.error}`
+                    });
+                }
+            }
+        }
 
-        await activeSock.sendMessage(targetJid, { text: messageText });
-        console.log(`✅ [Prayer Portal Bot] Sent reminder to +${formattedPhone} (${req.body.studentName || 'Student'})`);
+        const result = await sendWhatsAppDM(cleanPhone, messageText, studentName);
+        recentSentCache.set(cleanPhone, { ts: Date.now(), status: 'ok', error: null });
+        console.log(`✅ [Prayer Portal Bot] Sent reminder to +${result.cleanPhone} (${studentName})`);
 
         return res.status(200).json({
             ok: true,
-            idMessage: 'WA_BOT_' + Date.now(),
-            to: formattedPhone
+            idMessage: result.sentMsg?.key?.id || ('WA_BOT_' + Date.now()),
+            to: result.cleanPhone,
+            jid: result.jid
         });
     } catch (err) {
-        console.error('❌ [Prayer Portal Bot] Send error:', err.message);
-        return res.status(500).json({ ok: false, error: err.message });
+        const cleanPhone = normalizeWhatsAppPhone(req.body.phone || req.body.to || req.body.chatId || '');
+        if (cleanPhone) {
+            recentSentCache.set(cleanPhone, { ts: Date.now(), status: 'error', error: err.message });
+        }
+        return res.status(500).json({
+            ok: false,
+            error: err.message,
+            baileysVersion: INSTALLED_BAILEYS_VERSION,
+            waWebVersion: activeWaWebVersion.join('.')
+        });
     }
 });
 
@@ -484,6 +651,8 @@ app.get('/status', (req, res) => {
         ownerNumber: RAW_OWNER,
         boundGroup: targetGroupName || targetGroupJid || null,
         scheduledCount: scheduledMessages.length,
+        baileysVersion: INSTALLED_BAILEYS_VERSION,
+        waWebVersion: activeWaWebVersion.join('.'),
         hasSessionBackup: Boolean(getSessionBackupString()),
         usingEnvBackup: Boolean(ENV_SESSION_DATA)
     });
@@ -620,7 +789,7 @@ app.get('/', (req, res) => {
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>WA Auto-Scheduler Hub (v4.0)</title>
+        <title>WA Auto-Scheduler Hub (v4.1)</title>
         <style>
             * { box-sizing: border-box; }
             body { font-family: system-ui, -apple-system, sans-serif; background: #0b141a; color: #e9edef; padding: 20px; max-width: 680px; margin: 0 auto; }
@@ -640,13 +809,14 @@ app.get('/', (req, res) => {
     <body>
         <div class="card">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-                <h2 style="margin:0;">⏰ WA Auto-Scheduler Bot v4.0</h2>
+                <h2 style="margin:0;">⏰ WA Auto-Scheduler Bot v4.1</h2>
                 <span class="badge" id="conn-badge">Checking...</span>
             </div>
             <p style="color:#8696a0; font-size:14px; margin-top:8px;">
                 <strong>Status:</strong> <span id="status-text" style="color:#00a884; font-weight:bold;">${botConnectionStatus}</span><br>
                 <strong>Owner DM:</strong> +${RAW_OWNER} &bull; <strong>Bot Line:</strong> +<span id="bot-num">${pairingPhoneNumber}</span><br>
-                <strong>Connected Group:</strong> <span id="bound-group-text">${targetGroupName || targetGroupJid || 'Not bound yet'}</span> &bull; <strong>Schedules:</strong> <span id="sched-count">${scheduledMessages.length}</span>
+                <strong>Connected Group:</strong> <span id="bound-group-text">${targetGroupName || targetGroupJid || 'Not bound yet'}</span> &bull; <strong>Schedules:</strong> <span id="sched-count">${scheduledMessages.length}</span><br>
+                <strong>Engine:</strong> Baileys v<span id="baileys-ver">${INSTALLED_BAILEYS_VERSION}</span> &bull; WA Web <span id="wa-ver">${activeWaWebVersion.join('.') || '...'}</span>
             </p>
             <hr style="border-color:#2a3942; margin: 18px 0;">
 
@@ -655,6 +825,7 @@ app.get('/', (req, res) => {
                 <p style="font-size:14px; color:#d1d7db;">Connected group receives <strong>only scheduled messages</strong>.<br>Control everything privately in DM with <code>.groups</code>, <code>.bind 1</code>, and <code>.schedule daily 07:00 Assalamu Alaikum!</code></p>
                 <div style="margin-top:16px; display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
                     <a class="btn" href="/backup">🔐 Get SESSION_DATA Key</a>
+                    <a class="btn btn-secondary" href="/heal">🩺 Heal Signal Sessions</a>
                     <a class="btn btn-danger" href="/reset">🔌 Disconnect / Relink</a>
                 </div>
             </div>
@@ -689,6 +860,7 @@ app.get('/', (req, res) => {
                     document.getElementById('bot-num').textContent = data.botNumber;
                     document.getElementById('bound-group-text').textContent = data.boundGroup || 'Not bound yet';
                     document.getElementById('sched-count').textContent = data.scheduledCount || 0;
+                    if (data.waWebVersion) document.getElementById('wa-ver').textContent = data.waWebVersion;
                     const badge = document.getElementById('conn-badge');
                     if (data.isConnected) {
                         badge.textContent = 'ONLINE 24/7';
@@ -728,6 +900,8 @@ app.get('/ping', (req, res) => res.status(200).send('PONG - Scheduler Bot Awake 
 // Reset broken Signal message sessions (fixes Bad MAC) WITHOUT logging out WhatsApp
 app.get('/heal', async (req, res) => {
     try {
+        jidCache.clear();
+        recentSentCache.clear();
         if (fs.existsSync(AUTH_DIR)) {
             const files = fs.readdirSync(AUTH_DIR);
             for (const f of files) {
@@ -739,7 +913,7 @@ app.get('/heal', async (req, res) => {
         if (activeSock && isConnected && typeof activeSock.assertSessions === 'function') {
             await activeSock.assertSessions([OWNER_NUMBER], true);
         }
-        res.status(200).send('✅ Signal sessions refreshed! Send .menu in DM on WhatsApp now.');
+        res.status(200).send('✅ Signal sessions & JID cache refreshed! Send .menu in DM on WhatsApp now.');
     } catch (e) {
         res.status(500).send('Heal error: ' + e.message);
     }
@@ -747,6 +921,7 @@ app.get('/heal', async (req, res) => {
 
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 24/7 Keep-Alive & Scheduler Server running on port ${PORT}`);
+    console.log(`📦 Installed @whiskeysockets/baileys: v${INSTALLED_BAILEYS_VERSION}`);
     console.log(`👑 Owner Number configured: +${RAW_OWNER}`);
     console.log(`🤖 Bot Number configured:   +${pairingPhoneNumber}`);
 
@@ -774,6 +949,9 @@ async function checkAndSend9PmPrayerReminders(forceManual = false) {
     let sentCount = 0;
     let pendingCount = 0;
 
+    // Deduplicate across duplicate Firestore classes by studentId and phone+studentName
+    const processedStudentKeys = new Set();
+
     try {
         const ist = getKeralaISTNow();
         const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/artifacts/${PRAYER_PORTAL_APP_ID}/public/data`;
@@ -793,7 +971,7 @@ async function checkAndSend9PmPrayerReminders(forceManual = false) {
 
             for (let idx = 0; idx < studentsArr.length; idx++) {
                 const stFields = studentsArr[idx]?.mapValue?.fields || {};
-                const stName = stFields.name?.stringValue || '';
+                const stName = (stFields.name?.stringValue || '').trim();
                 if (!stName) continue;
 
                 const numMatch = className.match(/\d+/);
@@ -801,6 +979,19 @@ async function checkAndSend9PmPrayerReminders(forceManual = false) {
                 const stId = (stFields.studentId?.stringValue || `HIM-${prefix}${String(idx + 1).padStart(2, '0')}`).toUpperCase();
                 const phone1 = (stFields.phone1?.stringValue || '').trim();
                 const phone2 = (stFields.phone2?.stringValue || '').trim();
+
+                const validPhones = [...new Set(
+                    [phone1, phone2]
+                        .map(p => normalizeWhatsAppPhone(p))
+                        .filter(p => p.length >= 10 && p.length <= 15)
+                )];
+
+                // Skip empty duplicate student records that have no phones if we already processed them,
+                // or track once we actually have a student with phones
+                const dedupeKey = `${stId}::${stName.toLowerCase()}`;
+                if (validPhones.length === 0) continue;
+                if (processedStudentKeys.has(dedupeKey)) continue;
+                processedStudentKeys.add(dedupeKey);
 
                 const stRec = recFields[stName]?.mapValue?.fields || {};
                 const alreadyReminded = Boolean(stRec.remindedAt9PM?.stringValue);
@@ -821,8 +1012,6 @@ async function checkAndSend9PmPrayerReminders(forceManual = false) {
 
                 if (doneCount < 5) {
                     pendingCount++;
-                    const validPhones = [phone1, phone2].map(p => p.replace(/[^0-9]/g, '')).filter(p => p.length >= 10);
-                    if (validPhones.length === 0) continue;
 
                     const sheetUrl = `${PRAYER_PORTAL_DOMAIN}/?class=${encodeURIComponent(className)}&id=${encodeURIComponent(stId)}&name=${encodeURIComponent(stName)}&sheet=only`;
                     const statusLine = (!openedToday && doneCount === 0)
@@ -832,14 +1021,12 @@ async function checkAndSend9PmPrayerReminders(forceManual = false) {
                     const msgText = `*HIM PULLANITHAZHAM (${className}) - 9:00 PM Prayer Reminder* 🌙\nAssalamu Alaikum *${stName}* (ID: *${stId}*),\n\n${statusLine}\n\nPlease tap your personal Prayer Sheet link below and mark your daily prayers before sleeping:\n${sheetUrl}`;
 
                     let deliveredAny = false;
-                    for (const rawP of validPhones) {
-                        const cleanP = rawP.length === 10 ? '91' + rawP : rawP;
+                    for (const cleanP of validPhones) {
                         try {
-                            await activeSock.sendMessage(`${cleanP}@s.whatsapp.net`, { text: msgText });
+                            await sendWhatsAppDM(cleanP, msgText, stName);
                             deliveredAny = true;
-                            await delay(1200);
                         } catch (sendErr) {
-                            console.error(`Failed sending 9PM reminder to ${stName} (${cleanP}):`, sendErr.message);
+                            console.error(`Failed sending 9PM reminder to ${stName} (+${cleanP}):`, sendErr.message);
                         }
                     }
 
@@ -880,7 +1067,6 @@ setInterval(() => {
 // ============================================================================
 const logger = pino({ level: 'silent' });
 
-// Lightweight retry cache required by Baileys to auto-recover from "Bad MAC" errors
 const retryMap = new Map();
 const msgRetryCounterCache = {
     get: (key) => retryMap.get(key),
@@ -889,7 +1075,6 @@ const msgRetryCounterCache = {
     flushAll: () => retryMap.clear()
 };
 
-// Fetch all groups the bot is currently in and refresh cachedGroupsList
 async function refreshParticipatingGroups(sock) {
     const groupsObj = await sock.groupFetchAllParticipating();
     cachedGroupsList = Object.values(groupsObj || {})
@@ -898,9 +1083,7 @@ async function refreshParticipatingGroups(sock) {
     return cachedGroupsList;
 }
 
-// Fetch the live WhatsApp Web client version to prevent 405 Connection Failure errors
 async function getLiveWhatsAppVersion() {
-    // 1. Try Baileys live WA Web fetcher first
     if (typeof fetchLatestWaWebVersion === 'function') {
         try {
             const r = await fetchLatestWaWebVersion();
@@ -911,7 +1094,6 @@ async function getLiveWhatsAppVersion() {
         } catch (e) {}
     }
 
-    // 2. Directly read client_revision from web.whatsapp.com/sw.js
     try {
         const rev = await new Promise((resolve) => {
             const req = https.get('https://web.whatsapp.com/sw.js', {
@@ -936,7 +1118,6 @@ async function getLiveWhatsAppVersion() {
         }
     } catch (e) {}
 
-    // 3. Try fetchLatestBaileysVersion if isLatest is true
     if (typeof fetchLatestBaileysVersion === 'function') {
         try {
             const r = await fetchLatestBaileysVersion();
@@ -947,7 +1128,6 @@ async function getLiveWhatsAppVersion() {
         } catch (e) {}
     }
 
-    // 4. Current late-2026 fallback version
     const fallback = [2, 3000, 1056109635];
     console.log('🌐 Using fallback WA Web version:', fallback.join('.'));
     return fallback;
@@ -972,6 +1152,7 @@ async function startSchedulerBot(forceRestart = false) {
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
         const version = await getLiveWhatsAppVersion();
+        activeWaWebVersion = version;
 
         const sock = makeWASocket({
             version,
@@ -982,16 +1163,12 @@ async function startSchedulerBot(forceRestart = false) {
             markOnlineOnConnect: true,
             syncFullHistory: false,
             generateHighQualityLinkPreview: false,
-            // Ignore incoming group messages (@g.us) so Baileys never tries to decrypt group chatter
-            // or fire failing sendRetryRequest / sendPeerDataOperationMessage calls.
-            // Outgoing scheduled messages to groups still work normally.
             shouldIgnoreJid: (jid) => !jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid === 'status@broadcast' || jid.endsWith('@broadcast'),
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 20000,
             retryRequestDelayMs: 1000,
             maxMsgRetryCount: 2,
-            // Return the real stored message on retry, or undefined so no placeholder text is ever sent
             getMessage: async (key) => {
                 if (key && key.id && sentMessagesStore.has(key.id)) {
                     return sentMessagesStore.get(key.id);
@@ -1073,7 +1250,6 @@ async function startSchedulerBot(forceRestart = false) {
                 try {
                     if (typeof sock.uploadPreKeysToServerIfRequired === 'function') await sock.uploadPreKeysToServerIfRequired();
                     else if (typeof sock.uploadPreKeys === 'function') await sock.uploadPreKeys();
-                    // Force fresh Signal session with Owner DM so post-redeploy commands decrypt cleanly
                     if (typeof sock.assertSessions === 'function') {
                         await sock.assertSessions([OWNER_NUMBER], true);
                     }
@@ -1108,15 +1284,11 @@ async function startSchedulerBot(forceRestart = false) {
 
                 const remoteJid = msg.key.remoteJid;
                 if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@newsletter') || remoteJid.endsWith('@broadcast')) continue;
-
-                // STRICT GROUP SILENCE: Never reply to or send anything inside any WhatsApp group.
-                // Groups ONLY receive scheduled messages from checkAndSendScheduledMessages().
                 if (remoteJid.endsWith('@g.us')) continue;
 
                 const text = extractMessageText(msg.message).trim();
                 if (!text) continue;
 
-                // Ignore bot's own formatted replies to prevent loops
                 if (msg.key.fromMe && /^(✅|📭|⚠️|🔓|🗑️|❌|📋|⏰|📅|🌙|🤖)/.test(text)) {
                     continue;
                 }
@@ -1141,26 +1313,22 @@ async function startSchedulerBot(forceRestart = false) {
                 if (!isOwner) continue;
 
                 try {
-                    // 0. MENU / STATUS (DM ONLY)
                     if (cmd === '!alive' || cmd === '!ping' || cmd === '!help' || cmd === '!menu' || cmd === '!msnu' || cmd === '!start') {
                         const boundDisplay = targetGroupJid
                             ? `${targetGroupName ? targetGroupName + ' ' : ''}(${targetGroupJid})`
                             : 'Not bound yet (Send .groups in DM)';
                         await sock.sendMessage(remoteJid, {
-                            text: `⏰ *WA Auto-Scheduler Bot v4.0 ONLINE!* ✅\n\n` +
+                            text: `⏰ *WA Auto-Scheduler Bot v4.1 ONLINE!* ✅\n\n` +
                                   `📌 *Connected Group:* ${boundDisplay}\n` +
                                   `📅 *Auto-Scheduled Messages:* ${scheduledMessages.length}\n` +
-                                  `🔇 *Group Mode:* Scheduled Messages ONLY (No Radio / No Replies)\n\n` +
+                                  `📦 *Engine:* Baileys v${INSTALLED_BAILEYS_VERSION}\n` +
+                                  `🔇 *Group Mode:* Scheduled Messages ONLY\n\n` +
                                   `*📌 Bind Group from DM:*\n` +
                                   `• \`.groups\` (List all bot groups with numbers)\n` +
                                   `• \`.bind <number>\` (Bind group from DM, e.g. \`.bind 1\`)\n` +
                                   `• \`.unbind\` (Unbind current group)\n\n` +
                                   `*⏰ Automatic Scheduled Messages (IST):*\n` +
                                   `• \`.schedule <days> <time> <message>\`\n` +
-                                  `  _Example 1:_ \`.schedule daily 07:00 Assalamu Alaikum!\`\n` +
-                                  `  _Example 2:_ \`.schedule fri 11:30am Jumu'ah Mubarak!\`\n` +
-                                  `  _Example 3:_ \`.schedule mon,wed,fri 20:30 Class starts soon\`\n` +
-                                  `  _Example 4:_ \`.schedule 2026-12-05 09:00 Exam today\`\n` +
                                   `• \`.schedules\` (View all scheduled messages)\n` +
                                   `• \`.delschedule <number>\` (Delete a schedule)\n` +
                                   `• \`.testschedule <number>\` (Test send a schedule now)\n\n` +
@@ -1170,7 +1338,6 @@ async function startSchedulerBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 1. LIST ALL GROUPS (FOR DM BINDING)
                     if (cmd === '!groups' || cmd === '!listgroups') {
                         const groups = await refreshParticipatingGroups(sock);
                         if (groups.length === 0) {
@@ -1188,7 +1355,6 @@ async function startSchedulerBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 2. BIND GROUP FROM DM (Never sends any confirmation message to the group)
                     if (cmd === '!bind') {
                         if (!query) {
                             const groups = await refreshParticipatingGroups(sock);
@@ -1203,7 +1369,6 @@ async function startSchedulerBot(forceRestart = false) {
                             continue;
                         }
 
-                        // Direct JID provided (e.g. .bind 120363xxxx@g.us)
                         if (query.endsWith('@g.us')) {
                             let grpName = '';
                             try {
@@ -1212,7 +1377,7 @@ async function startSchedulerBot(forceRestart = false) {
                             } catch (e) {}
                             saveBoundGroupJid(query, grpName);
                             await sock.sendMessage(remoteJid, {
-                                text: `✅ *Bound Group via DM!*\n📌 *Group:* ${grpName || query}\n🆔 \`${query}\`\n\nOnly scheduled messages will be sent to this group. Set one with \`.schedule daily 08:00 Your message\``
+                                text: `✅ *Bound Group via DM!*\n📌 *Group:* ${grpName || query}\n🆔 \`${query}\``
                             }, { quoted: msg });
                             continue;
                         }
@@ -1241,35 +1406,28 @@ async function startSchedulerBot(forceRestart = false) {
 
                         saveBoundGroupJid(selectedGroup.id, selectedGroup.subject);
                         await sock.sendMessage(remoteJid, {
-                            text: `✅ *Bound Group Successfully from DM!*\n\n📌 *Group Name:* ${selectedGroup.subject}\n🆔 *Group ID:* \`${selectedGroup.id}\`\n\n_(Saved permanently to Firebase! Only scheduled messages will be sent to this group.)_`
+                            text: `✅ *Bound Group Successfully from DM!*\n\n📌 *Group Name:* ${selectedGroup.subject}\n🆔 *Group ID:* \`${selectedGroup.id}\``
                         }, { quoted: msg });
                         continue;
                     }
 
-                    // 3. UNBIND GROUP
                     if (cmd === '!unbind') {
                         saveBoundGroupJid(null, '');
                         await sock.sendMessage(remoteJid, { text: `🔓 Unbound group!` }, { quoted: msg });
                         continue;
                     }
 
-                    // 4. ADD AUTOMATIC SCHEDULED MESSAGE (.schedule / .setmsg / .addmsg)
                     if (cmd === '!schedule' || cmd === '!setmsg' || cmd === '!addmsg') {
                         if (!targetGroupJid) {
                             await sock.sendMessage(remoteJid, {
-                                text: `⚠️ *No Group Bound Yet!*\nFirst run \`.groups\` and \`.bind <number>\` in DM to choose which group should receive the scheduled message.`
+                                text: `⚠️ *No Group Bound Yet!*\nFirst run \`.groups\` and \`.bind <number>\` in DM.`
                             }, { quoted: msg });
                             continue;
                         }
 
                         if (args.length < 3) {
                             await sock.sendMessage(remoteJid, {
-                                text: `⚠️ *Usage:* \`.schedule <days> <time> <message>\`\n\n` +
-                                      `*Examples (IST Time):*\n` +
-                                      `• \`.schedule daily 07:00 Assalamu Alaikum! Good Morning.\`\n` +
-                                      `• \`.schedule fri 11:30am Jumu'ah Mubarak everyone!\`\n` +
-                                      `• \`.schedule mon,wed,fri 20:30 Madrasa class reminder!\`\n` +
-                                      `• \`.schedule 2026-12-05 09:00 Special announcement\``
+                                text: `⚠️ *Usage:* \`.schedule <days> <time> <message>\``
                             }, { quoted: msg });
                             continue;
                         }
@@ -1281,7 +1439,7 @@ async function startSchedulerBot(forceRestart = false) {
                         const parsedDays = parseScheduleDays(rawDays);
                         if (!parsedDays) {
                             await sock.sendMessage(remoteJid, {
-                                text: `❌ Invalid days: \`${rawDays}\`\nUse \`daily\`, day names like \`fri\` or \`mon,wed,fri\`, or a date like \`2026-12-05\`.`
+                                text: `❌ Invalid days: \`${rawDays}\``
                             }, { quoted: msg });
                             continue;
                         }
@@ -1289,7 +1447,7 @@ async function startSchedulerBot(forceRestart = false) {
                         const parsedTime = parseScheduleTime(rawTime);
                         if (!parsedTime) {
                             await sock.sendMessage(remoteJid, {
-                                text: `❌ Invalid time: \`${rawTime}\`\nUse 24-hour (e.g. \`21:00\`, \`07:30\`) or 12-hour (e.g. \`9:00pm\`, \`7:30am\`).`
+                                text: `❌ Invalid time: \`${rawTime}\``
                             }, { quoted: msg });
                             continue;
                         }
@@ -1320,17 +1478,15 @@ async function startSchedulerBot(forceRestart = false) {
                                   `📌 *Target Group:* ${destName}\n` +
                                   `📅 *Days:* ${newSchedule.dayLabel}\n` +
                                   `⏰ *Time (IST):* ${newSchedule.timeDisplay} (${newSchedule.time})\n` +
-                                  `💬 *Message:* ${newSchedule.message}\n\n` +
-                                  `_(Saved permanently to Firebase! Type \`.schedules\` to view all or \`.testschedule ${scheduledMessages.length}\` to test now.)_`
+                                  `💬 *Message:* ${newSchedule.message}`
                         }, { quoted: msg });
                         continue;
                     }
 
-                    // 5. LIST SCHEDULED MESSAGES (.schedules / .listmsg / .msgs)
                     if (cmd === '!schedules' || cmd === '!listmsg' || cmd === '!msgs') {
                         if (scheduledMessages.length === 0) {
                             await sock.sendMessage(remoteJid, {
-                                text: `📭 *No scheduled messages set yet.*\nUse \`.schedule daily 07:00 Assalamu Alaikum!\` to add one.`
+                                text: `📭 *No scheduled messages set yet.*`
                             }, { quoted: msg });
                             continue;
                         }
@@ -1343,16 +1499,15 @@ async function startSchedulerBot(forceRestart = false) {
                         }).join('\n\n');
 
                         await sock.sendMessage(remoteJid, {
-                            text: `📅 *Automatic Scheduled Messages (${scheduledMessages.length}):*\n\n${listText}\n\n*Manage:*\n• \`.delschedule <number>\` (Delete)\n• \`.testschedule <number>\` (Send test now)`
+                            text: `📅 *Automatic Scheduled Messages (${scheduledMessages.length}):*\n\n${listText}`
                         }, { quoted: msg });
                         continue;
                     }
 
-                    // 6. DELETE SCHEDULED MESSAGE (.delschedule / .delmsg / .removemsg)
                     if (cmd === '!delschedule' || cmd === '!delmsg' || cmd === '!removemsg') {
                         const idx = parseInt(query, 10) - 1;
                         if (isNaN(idx) || idx < 0 || idx >= scheduledMessages.length) {
-                            await sock.sendMessage(remoteJid, { text: '⚠️ Invalid schedule number. Send `.schedules` first to check numbers.' }, { quoted: msg });
+                            await sock.sendMessage(remoteJid, { text: '⚠️ Invalid schedule number. Send `.schedules` first.' }, { quoted: msg });
                             continue;
                         }
                         const removed = scheduledMessages.splice(idx, 1)[0];
@@ -1363,7 +1518,6 @@ async function startSchedulerBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 7. TEST SCHEDULED MESSAGE IMMEDIATELY (.testschedule / .testmsg)
                     if (cmd === '!testschedule' || cmd === '!testmsg') {
                         const idx = parseInt(query, 10) - 1;
                         if (isNaN(idx) || idx < 0 || idx >= scheduledMessages.length) {
@@ -1384,7 +1538,6 @@ async function startSchedulerBot(forceRestart = false) {
                         continue;
                     }
 
-                    // 8. 9:00 PM PRAYER REMINDER TRIGGER (Individual DMs only)
                     if (cmd === '!remind' || cmd === '!9pm' || cmd === '!reminders') {
                         await sock.sendMessage(remoteJid, {
                             text: `🌙 *Checking HIM Pullanithazham Student Prayer Portal (${FIREBASE_PROJECT_ID})* for unmarked prayers today...`
@@ -1423,7 +1576,6 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('uncaughtException', (err) => console.error('Caught exception:', err.message));
 process.on('unhandledRejection', (reason) => {
     const msg = reason?.message || String(reason || '');
-    // Suppress noisy Baileys 400 bad-request peer retry rejections
     if (msg.includes('bad-request') && reason?.data === 400) return;
     console.error('Unhandled rejection:', msg);
 });
