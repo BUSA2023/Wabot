@@ -24,16 +24,6 @@
  * ============================================================================
  */
 
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    fetchLatestBaileysVersion,
-    fetchLatestWaWebVersion,
-    makeCacheableSignalKeyStore,
-    Browsers,
-    delay
-} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
 const QRCode = require('qrcode');
@@ -41,10 +31,54 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
-// Read installed Baileys version for diagnostics
+// Local delay helper (works before Baileys ESM module is loaded)
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Dynamically loaded Baileys v7 (ESM) or v6 (CJS) exports
+let makeWASocket;
+let useMultiFileAuthState;
+let DisconnectReason;
+let fetchLatestBaileysVersion;
+let fetchLatestWaWebVersion;
+let makeCacheableSignalKeyStore;
+let Browsers;
+let baileysLoaded = false;
+
+/**
+ * Loads Baileys via dynamic import() so Baileys v7 (ESM-only) works seamlessly
+ * inside CommonJS bot.js on Node.js 20+. Supports both '@whiskeysockets/baileys' and 'baileys'.
+ */
+async function loadBaileys() {
+    if (baileysLoaded) return;
+    let mod;
+    try {
+        mod = await import('@whiskeysockets/baileys');
+    } catch (e1) {
+        mod = await import('baileys');
+    }
+    makeWASocket = mod.default?.default || mod.default || mod.makeWASocket;
+    useMultiFileAuthState = mod.useMultiFileAuthState;
+    DisconnectReason = mod.DisconnectReason;
+    fetchLatestBaileysVersion = mod.fetchLatestBaileysVersion;
+    fetchLatestWaWebVersion = mod.fetchLatestWaWebVersion;
+    makeCacheableSignalKeyStore = mod.makeCacheableSignalKeyStore;
+    Browsers = mod.Browsers;
+    baileysLoaded = true;
+}
+
+// Read installed Baileys version directly from node_modules (bypasses ESM exports restrictions)
 let INSTALLED_BAILEYS_VERSION = 'unknown';
 try {
-    INSTALLED_BAILEYS_VERSION = require('@whiskeysockets/baileys/package.json').version;
+    const candidates = [
+        path.join(__dirname, 'node_modules', '@whiskeysockets', 'baileys', 'package.json'),
+        path.join(__dirname, 'node_modules', 'baileys', 'package.json')
+    ];
+    for (const pkgPath of candidates) {
+        if (fs.existsSync(pkgPath)) {
+            INSTALLED_BAILEYS_VERSION = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')).version;
+            break;
+        }
+    }
 } catch (e) {}
 
 // ============================================================================
@@ -1141,6 +1175,9 @@ async function startSchedulerBot(forceRestart = false) {
     let pairingRequestedForThisSocket = false;
 
     try {
+        // Ensure Baileys v7 ESM module is loaded before initializing socket
+        await loadBaileys();
+
         if (wsKeepAliveInterval) { clearInterval(wsKeepAliveInterval); wsKeepAliveInterval = null; }
         if (activeSock) {
             try { activeSock.ev.removeAllListeners(); activeSock.ws.close(); } catch (e) {}
