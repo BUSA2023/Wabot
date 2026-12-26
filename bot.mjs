@@ -1,11 +1,13 @@
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  Browsers, DEFAULT_CONNECTION_CONFIG, DisconnectReason, makeWASocket, useSqliteAuthState
+  Browsers, DEFAULT_CONNECTION_CONFIG, DisconnectReason, makeWASocket
 } from 'baileys';
 import { createSongHandler, phone } from './play.mjs';
+
+import { openSession } from './session.mjs';
 
 export function healthServer() {
   return createServer((req, res) => {
@@ -20,14 +22,22 @@ export function bindBot(sock, auth, botNumber, handleSong, log = console.log) {
   let requested = false;
   let pending = Promise.resolve();
   sock.ev.on('creds.update', () => auth.saveCreds().catch(() => {
-    log('Session save failed. Check DATA_DIR and available disk space.');
+    log('Session save failed. Check the configured session store.');
   }));
   sock.ev.on('connection.update', async ({ connection, qr, lastDisconnect, passkeyRequired }) => {
     if (passkeyRequired) log('WhatsApp requested a passkey. This pairing cannot complete automatically.');
-    if (connection === 'open') log('WhatsApp connected. Send .play Connecting Rainbows from the owner account.');
+    if (connection === 'open') {
+      try {
+        await auth.saveCreds();
+        log(auth.backend === 'postgres' ? 'WhatsApp connected. Login saved in encrypted PostgreSQL storage.' :
+          'WhatsApp connected. Login saved in local SQLite storage.');
+      } catch { log('WhatsApp connected, but the login could not be saved.'); }
+    }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
-      if (code === DisconnectReason.loggedOut) log('Logged out. Stop the process, move the old session aside and pair again.');
+      if (code === DisconnectReason.loggedOut) log(auth.backend === 'postgres' ?
+        'WhatsApp logged out. To pair again use a new SESSION_NAME with SESSION_IMPORT_LOCAL=off.' :
+        'Logged out. Stop the process, move the old session aside and pair again.');
       else if (code === DisconnectReason.connectionReplaced) log('Another connection replaced this one. Use one running instance.');
       else if (code !== DisconnectReason.restartRequired) log('WhatsApp disconnected. Status ' + (code ?? 'unknown'));
     }
@@ -59,11 +69,22 @@ async function main() {
   if (botNumber === ownerNumber) throw new Error('The bot and owner must use two different WhatsApp numbers.');
   const dir = resolve(process.env.DATA_DIR || './data');
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const auth = await useSqliteAuthState({ dbPath: join(dir, 'session.sqlite'), driver: 'node:sqlite' });
-  const current = auth.state.creds.me?.id?.split(/[:@]/)[0];
-  if (auth.state.creds.account && current && current !== botNumber) {
-    auth.close();
-    throw new Error('This DATA_DIR belongs to a different bot. Choose the correct session directory.');
+  let stopping = false;
+  const auth = await openSession({dir, number: botNumber, onFailure: reason => {
+    if (stopping) return;
+    console.error(reason);
+    process.exitCode = 1;
+    void stop().catch(() => { console.error('Shutdown failed.'); });
+  }});
+  if (auth.backend === 'postgres') {
+    console.log({
+      new:'New database session. Pair the bot phone once.',
+      migrated:'Previous SQLite login imported into PostgreSQL.',
+      restored:'Saved PostgreSQL session restored. Connecting to WhatsApp.',
+      pending:'Pairing is incomplete. Waiting for the bot phone.'
+    }[auth.source]);
+  } else {
+    console.log('Using local SQLite. On Render use a persistent disk or set DATABASE_URL and SESSION_DATA to retain login.');
   }
   const logger = DEFAULT_CONNECTION_CONFIG.logger.child({}, { level: 'silent' });
   const sock = makeWASocket({
@@ -79,13 +100,12 @@ async function main() {
   const server = healthServer();
   const port = Number(process.env.PORT || 3000);
   server.listen(port, process.env.PORT ? '0.0.0.0' : '127.0.0.1', () => console.log('Health check on port ' + port + ' at /ping'));
-  let stopping = false;
   async function stop() {
     if (stopping) return;
     stopping = true;
     server.close();
-    await sock.destroy();
-    auth.close();
+    try { await sock.destroy(); }
+    finally { await auth.close(); }
   }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);

@@ -1,13 +1,35 @@
-# WA RadioBot 2.2 · Play by song name or YouTube link
+# WA RadioBot 2.3 · Keep your WhatsApp login on Render
 
-Send **`.PLAY OM SPECIAL DUTY`** from the owner account in the group or private chat that should receive the reply. The bot checks your saved MP3s first, then the CC0 audio catalogs. When there is no matching file, it looks up listening links. It can also match a pasted YouTube link to a file you supplied.
+Start here if you already use the standalone bot. The previous `.play`, `.listen`, `.save` and `.import` commands are unchanged. This update saves WhatsApp credentials and changing device keys in an encrypted PostgreSQL database. The bot reloads them when a new instance starts.
 
-## Update your Render service
+## Set up once on Render
 
-1. Keep a private backup of your music. Render Free can lose the local session and uploaded files on deploy. Be ready to pair the bot phone again.
-2. Extract the ZIP. For the standalone 2.x bot, upload the extracted project into the root of your existing GitHub repository, beside `bot.mjs`. The five files needed for this upgrade are `play.mjs`, `youtube.mjs`, `commons.mjs`, `package.json` and `package-lock.json`. Update them together. Keep `.env`, your media and your session out of GitHub.
-3. In Render, use **Build Command** `npm run build:render` and **Start Command** `npm start`. Keep `OWNER_NUMBER` and `BOT_NUMBER` in Environment. Use `ONLINE_SEARCH=on`. The new settings `LISTEN_LINKS` and `YOUTUBE_SEARCH` default to `on`.
-4. Deploy the updated commit. When the log shows “WhatsApp connected”, try `.listen OM SPECIAL DUTY` and then `.play OM SPECIAL DUTY`. Test automatic CC0 audio delivery with `.play Connecting Rainbows`.
+1. **Create a PostgreSQL database.** Use a private database that will remain available. For example, create a project at [Neon](https://console.neon.tech/), click **Connect** and copy the full PostgreSQL connection string. The default pooled connection works. The database role needs permission to create tables in the public schema. Avoid a trial database that expires. [Render Free Postgres expires after 30 days](https://render.com/docs/free).
+2. **Create one private key.** Extract the ZIP on your phone or PC. Open `session-key.html` from the extracted folder in a browser. Tap **Generate key** and **Copy key**. Save it in your password manager. This offline page makes a random 64-character key and sends nothing over the network. It has no access to your WhatsApp account. If a browser blocks copying, select the text and copy it manually.
+3. **Set two values.** In the [Render Dashboard](https://dashboard.render.com/), select your bot → **Environment** → **Edit** → **Add variable**. Keep your current `OWNER_NUMBER` and `BOT_NUMBER` values. Add the following and choose **Save only** while updating the code.
+
+| Variable | Private value |
+| --- | --- |
+| `DATABASE_URL` | The full PostgreSQL connection string copied from Connect |
+| `SESSION_DATA` | The private key from the offline page. Keep it unchanged |
+
+4. **Update your GitHub project.** For the previous standalone v2.2, replace `bot.mjs`, `package.json` and `package-lock.json` and add `session.mjs` in the same folder. For v2.0 or v2.1, upload the complete extracted project into the repository root. Keep your actual `.env`, music and authentication files private. The offline key page does not have to be uploaded.
+5. **Deploy one instance.** Use Node 24, **Build Command** `npm run build:render`, **Start Command** `npm start` and health path `/ping`. Deploy the latest commit if auto-deploy is off. If your previous database is accessible, see the migration instructions below before starting.
+6. **Pair once if requested.** In your private Render logs, find the bot phone pairing code. On the bot phone go to WhatsApp → Linked devices → Link a device → Link with phone number instead. Enter the code there. Wait for “WhatsApp connected. Login saved in encrypted PostgreSQL storage.” Only use logs you control.
+7. **Verify recovery.** Restart the service once. Look for “Saved PostgreSQL session restored. Connecting to WhatsApp.” followed by “WhatsApp connected.” Test `.play` from your owner account. You can change the code or redeploy without generating another key.
+
+### Existing session and recovery
+
+- **Your previous file is still available.** Stop the old bot first. If you have the original `DATA_DIR/session.sqlite` and its companion files on a private machine or persistent volume, point `DATA_DIR` there and set `SESSION_IMPORT_LOCAL=on` together with the two variables. The bot imports a paired SQLite login only into an empty database slot, checks the bot number and verifies the key IDs. Wait for “Previous SQLite login imported into PostgreSQL.” Set `SESSION_IMPORT_LOCAL=off` after migration. An existing cloud login always wins. Run one instance at a time. Do not upload a SQLite file to GitHub.
+- **Render already erased your local session.** Leave `SESSION_IMPORT_LOCAL=off` and pair once. The old session cannot be reconstructed from a phone number or a pairing code. The old bot does not expose a `/backup` page.
+- **What to keep.** `SESSION_DATA` is an encryption key. The database contains the up-to-date login. You need both. Never share either value or the pairing code in chats, screenshots or public files. No secrets come in this ZIP. The program does not serve a public backup URL. The key generator is for initial setup only.
+- **If the database is unreachable or the key is wrong**, the bot stops without replacing your login. Check the original key, database, role, network and `BOT_NUMBER`. Do not generate another key to fix a connection error. If only one variable is set, the bot refuses to start a temporary login.
+- **If WhatsApp revokes the login**, or you remove the linked device, pair again. Use a new `SESSION_NAME` such as `main2` with `SESSION_IMPORT_LOCAL=off`. Keep the current key. If the key itself was lost, first revoke the old linked device on the bot phone, then use a new key and new session name. Old slots stay in your private database until you remove them.
+- **Storage scope.** The database protects your login only. It does not store MP3s, provide continuous hosting, or prevent WhatsApp from signing a device out. Render Free can sleep and lose local uploads. Keep copies of your songs. If you have a persistent disk, you can instead leave both new variables blank and keep the original SQLite behavior with `DATA_DIR` on that disk.
+
+## Play by title or YouTube link
+
+Send **`.PLAY OM SPECIAL DUTY`** from the owner account in the group or private chat that should receive the reply. The bot checks your saved MP3s first, then the CC0 catalogs. When there is no matching file, it looks up listening links. It can also match a pasted YouTube link to a file you supplied.
 
 ## Getting an audio reply
 
@@ -52,7 +74,7 @@ An exact local title wins, followed by a unique partial local match. For a diffe
 
 ## Choose one way to connect
 
-- **Existing Baileys bot** — use A to keep your other commands, queue and login.
+- **Existing Baileys bot** — use A only to add the song commands to a separate project. That project keeps its own session handling. The Render session setup above uses the included standalone bot.
 - **Only have the HTML page** — use B. It starts a separate, owner-only WhatsApp bot with the commands above. The original HTML simulates a chat in a browser.
 
 ### A · Add the handler to your Node.js bot
@@ -103,7 +125,11 @@ Use Node.js 24 and two different WhatsApp accounts. On Windows, extract the ZIP,
 | --- | --- |
 | OWNER_NUMBER | Your personal WhatsApp account that types the commands |
 | BOT_NUMBER | Your separate WhatsApp account that sends the audio |
-| DATA_DIR | Writable folder for the private session and uploaded tracks. Defaults to ./data |
+| DATABASE_URL | Private PostgreSQL URL. Leave blank with SESSION_DATA to use SQLite |
+| SESSION_DATA | 64 hexadecimal characters from the offline key generator |
+| SESSION_NAME | Optional database slot. Defaults to main |
+| SESSION_IMPORT_LOCAL | Leave off unless importing a previous accessible SQLite login |
+| DATA_DIR | Writable folder for uploaded tracks and local SQLite mode. Defaults to ./data |
 | SONGS_DIR | Folder of existing MP3s. Defaults to ./songs |
 | ONLINE_SEARCH | Enabled by default. Set to off for local files only |
 | LISTEN_LINKS | Enabled by default. Set to off to disable listening links |
@@ -134,7 +160,7 @@ Only the owner can run these commands. The bot sends the MP3 without re-encoding
 
 Use the folder containing `package.json` as the root of a Node web service. Keep the source private. Set Node to 24, build command to `npm run build:render`, start command to `npm start`, and health path to `/ping`. Set `OWNER_NUMBER` and `BOT_NUMBER` in Environment. Render provides the port. The pairing code appears in server logs, so restrict log access. Run one instance.
 
-For lasting storage, mount a persistent disk, for example at `/var/data`, and set `DATA_DIR=/var/data/wa-radio`. That directory contains both your linked-device session and MP3s added over WhatsApp. Keep the session private. No public route serves these files. The `/ping` response confirms the web process is running. Check the connection message in the logs for WhatsApp status.
+For lasting local storage of uploaded MP3s and optional SQLite sessions, mount a persistent disk, for example at `/var/data`, and set `DATA_DIR=/var/data/wa-radio`. PostgreSQL mode keeps the session in the database. SQLite mode keeps it on this disk. Keep the session private. No public route serves these files. The `/ping` response confirms the web process is running. Check the connection message in the logs for WhatsApp status.
 
 [Render Free web services](https://render.com/docs/free) can sleep after 15 idle minutes and lose local changes on spin-down, restart or deploy. They do not support persistent disks. To keep your songs and session, use a host with persistent storage or run on your PC.
 
@@ -155,7 +181,7 @@ Open **Live Simulator & Player**, choose **Select MP3s**, select your own files,
 - If the bot ignores you, confirm the two numbers, the owner account and the bot's group membership. Test in a DM first. If WhatsApp provides only an unmapped private identifier, the command is ignored until the owner can be verified.
 - To check online access separately, run `npm run check:online` after `npm ci` in this ZIP. This tests the [CC0 Emotional Piano sample](https://commons.wikimedia.org/wiki/File:Emotional_piano.wav) from Wikimedia. Use `npm run check:online -- --backup` for FreePD. Wait for any active cooldown to end before testing the affected provider. Neither command uses your WhatsApp login.
 - If a saved song is missing, type `.songs` privately. Use the exact saved title or send the MP3 again. A file renamed from another format to .mp3 must be converted to MP3 first.
-- Keep `.env`, `data/`, personal music and database files out of public repositories. If logged out, stop the bot and move only the old session database and its companion files to a private backup before pairing again. Keep the uploads folder.
-- `npm test` uses silent MP3s, test search results and a mock upload. No test command sends a WhatsApp message. No credentials are bundled.
+- Keep `.env`, `data/`, personal music and database files out of public repositories. In local SQLite mode, if logged out, stop the bot and move only the old session database and its companion files to a private backup before pairing again. Keep the uploads folder.
+- `npm test` uses silent MP3s, test search results and a mock upload. No test command sends a WhatsApp message. No credentials are bundled. Database integration tests run only if you set `TEST_DATABASE_URL` to a separate disposable PostgreSQL database with trusted TLS. They use temporary sessions and create the two test tables if absent.
 
-[Baileys pairing guide](https://baileys.wiki/authentication/pairing-code) · [Media messages](https://baileys.wiki/messaging/media-messages) · [Render disks](https://render.com/docs/disks)
+[Baileys pairing guide](https://baileys.wiki/authentication/pairing-code) · [Media messages](https://baileys.wiki/messaging/media-messages) · [Render disks](https://render.com/docs/disks) · [Render environment variables](https://render.com/docs/configure-environment-variables) · [Neon connection guide](https://neon.com/docs/connect/connect-from-any-app)

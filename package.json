@@ -1,6 +1,6 @@
 {
   "name": "wa-radio-play",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "Owner-only WhatsApp audio library with CC0 search and listening links",
@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "baileys": "7.3.1",
+    "pg": "8.23.1",
     "ytdl-core": "4.11.5"
   }
 }

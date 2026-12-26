@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Private session key · WA RadioBot</title>
+<style>
+* {box-sizing:border-box}
+body{min-height:100vh;margin:0;padding:32px 20px;display:grid;place-items:center;background:#0b171b;color:#f2faf8;font:16px/1.55 system-ui,sans-serif}
+main{width:min(100%,510px);min-width:0}
+header{display:flex;align-items:center;gap:12px;font-size:14px;font-weight:660}
+header span{margin-left:auto;color:#a6c0bc;font-weight:500;font-size:13px}
+svg{width:34px;height:34px;color:#66e2b6}
+h1{font-size:clamp(26px,6vw,36px);margin:36px 0 10px;letter-spacing:-.04em;line-height:1.15}
+p{color:#bdd1d0;margin:0 0 24px}
+code,label{color:#75e2bc;font:600 .92em ui-monospace,monospace}
+label{display:block;margin-bottom:8px}
+input{background:#061115;border:1px solid #365157;color:#ffffff;padding:14px 12px;font:16px ui-monospace,monospace;border-radius:10px;width:100%}
+input::placeholder{color:#8fabae}
+button{border:none;border-radius:10px;font:inherit;font-weight:650;background:#60e2b6;color:#071b16;padding:13px 16px;cursor:pointer;flex:1}
+button:disabled{cursor:default;background:#23383c;color:#93afae}
+button:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:3px}
+form{display:contents}
+div{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}
+#status{display:block;font-size:14px;color:#9cdccb;min-height:46px}
+footer{border-top:1px solid #34494e;margin-top:14px;padding-top:18px;font-size:14px;color:#bed3d3}
+strong{color:#fff}
+</style></head>
+<body>
+<main>
+<header><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M3 13v6m6-11v16m7-21v26m7-20v14m6-10v6"/></svg> WA RadioBot <span>Offline setup</span></header>
+<h1>Private session key</h1>
+<p>Generate this key once to encrypt your bot’s login. Paste it into the <code>SESSION_DATA</code> variable in Render and keep a private copy.</p>
+<label for="key">SESSION_DATA</label>
+<input type="password" autocomplete="off" readonly id="key" placeholder="No key generated" spellcheck="false">
+<div><button id="generate" type="button">Generate key</button><button id="copy" type="button" disabled>Copy key</button></div>
+<output id="status" aria-live="polite">The key stays in this tab until you copy it. This page has no network access.</output>
+<footer><strong>Already set up?</strong> Keep using your existing key. A different key cannot reopen the saved login. Never send the key, database URL or pairing code to anyone.</footer>
+</main>
+<script>
+const field=document.querySelector('#key'), start=document.querySelector('#generate'),
+copy=document.querySelector('#copy'), statusLine=document.querySelector('#status');
+start.addEventListener('click',()=>{
+  if(field.value) return;
+  const bytes=crypto.getRandomValues(new Uint8Array(32));
+  field.value=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');
+  start.disabled=true;
+  start.textContent='Key ready';
+  copy.disabled=false;
+  statusLine.textContent='Copy the key now. Closing or refreshing this page clears it.';
+});
+copy.addEventListener('click',async()=>{
+  if(!field.value) return;
+  try{
+    await navigator.clipboard.writeText(field.value);
+    statusLine.textContent='Copied. Paste into SESSION_DATA and save a private copy before closing this tab.';
+  } catch{
+    field.type='text';
+    field.focus();
+    field.select();
+    statusLine.textContent='Copy the selected text manually. Use Ctrl+C on Windows. The key hides when you leave the field.';
+  }
+});
+field.addEventListener('blur',()=>{field.type='password'});
+window.addEventListener('pagehide',()=>{field.value='';start.disabled=false;start.textContent='Generate key';copy.disabled=true;statusLine.textContent='Key cleared.'});
+</script>
+</body></html>
