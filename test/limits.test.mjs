@@ -127,13 +127,14 @@ test('backup results work during a Wikimedia cooldown, and external redirects ar
 test('same-chat .search cached and .play #1 work while online search is limited',async()=>{
   const calls=[],sent=[];
   const sock={async sendMessage(jid,content){sent.push({jid,content})}};
-  const handle=createSongHandler({ownerNumber,online:true,songsDir:'./test/nonexistent',uploadDir:'./test/nonexistent',
+  const handle=createSongHandler({ownerNumber,online:true,listenLinks:true,youtubeSearch:false,songsDir:'./test/nonexistent',uploadDir:'./test/nonexistent',
     fetchImpl:async url=>{calls.push(url);return calls.length===1?results():new URL(url).hostname===media?audio():limited('90')}});
   const group='1200011111@g.us';
   for (const text of ['.play Blue Horizon','.play Other','.search cached','.play #1']) {
     await handle(sock,{key:{id:String(sent.length+1),remoteJid:group,participant:ownerNumber+'@s.whatsapp.net'},message:{conversation:text}});
   }
-  assert.equal(calls.length,3);
+  assert.deepEqual(calls.map(u=>new URL(u).hostname),[api,media,api,'itunes.apple.com']);
+  assert.match(sent[1].content.text,/Search YouTube Music/);
   assert.equal(sent.length,4);
   assert.match(sent[1].content.text,/90 seconds/);
   assert.match(sent[2].content.text,/Recently downloaded.*\n1. Blue Horizon/);

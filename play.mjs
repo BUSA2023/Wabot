@@ -1,6 +1,7 @@
 // Add this handler to an existing Baileys bot, or use bot.mjs to run it alone.
 import { mkdir, readdir, lstat, writeFile, link, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { createVideoSearch, videoId, watchPage } from './youtube.mjs';
 import { join, resolve } from 'node:path';
 import { downloadMediaMessage, getAudioDuration, getAudioMimetype } from 'baileys';
 
@@ -15,6 +16,108 @@ export function phone(value, label = 'OWNER_NUMBER') {
   return n;
 }
 
+// Resolve text and links only. Never request artwork, previews or audio from the store.
+function compact(title) {
+  return normalize(title).replaceAll(' ', '');
+}
+
+function cleanLabel(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 155);
+}
+
+function storeMatch(rows, query) {
+  const q = compact(query);
+  let best;
+  for (const row of rows.slice(0, 12)) {
+    if (row?.kind !== 'song' || !Number.isSafeInteger(row.trackId)) continue;
+    const title = cleanLabel(row.trackName);
+    const artist = cleanLabel(row.artistName);
+    if (!title || !artist || /:\/\/|www\.|@/i.test(title+artist)) continue;
+    // Be conservative about similar songs, e.g. karaoke and alternate mixes.
+    const original = compact(title);
+    const base = compact(title.replace(/\s*[\[(]from\s+.+[\])]\s*$/i, ''));
+    const by = compact(artist);
+    const score = q === original ? 4 : q === base ? 3 :
+      [original + by, by + original, base + by, by + base].includes(q) ? 2 : 0;
+    if (!score || (best && best.score >= score)) continue;
+    let url;
+    try { url = new URL(row.trackViewUrl); } catch { continue; }
+    if (url.origin !== 'https://music.apple.com' || url.username || url.password) continue;
+    const id = String(row.trackId);
+    if (/^\/in\/album\/[^/]+\/\d+$/.test(url.pathname) && url.searchParams.get('i') === id) {
+      url.search = '?i=' + id;
+    } else if (/^\/in\/song\/[^/]+\/\d+$/.test(url.pathname) && url.pathname.endsWith('/' + id)) {
+      url.search = '';
+    } else continue;
+    url.hash = '';
+    best = { title, artist, link: url.href, score };
+  }
+  return best;
+}
+
+function createListeningLinks(request, findVideo) {
+  const known = new Map();
+  const pending = new Map();
+  const calls = [];
+  let pausedUntil = 0;
+
+  async function resolveTitle(q) {
+    const now = Date.now();
+    const entry = known.get(q);
+    if (entry && entry.until > now) return entry.match;
+    while (calls.length && now - calls[0] >= 60000) calls.shift();
+    if (now < pausedUntil || calls.length >= 15) return null;
+    calls.push(now);
+    const url = new URL('https://itunes.apple.com/search');
+    url.search = new URLSearchParams({term:q,country:'IN',media:'music',entity:'song',limit:'10'});
+    const res = await request(url.href, {
+      redirect:'error', signal:AbortSignal.timeout(8000), headers:{Accept:'application/json'}
+    });
+    if (res.status === 429 || res.status === 503) {
+      const raw = res.headers.get('retry-after') || '';
+      const until = /^\d+$/.test(raw) ? Date.now()+Number(raw)*1000 : Date.parse(raw);
+      pausedUntil = Math.max(Date.now()+60000, Number.isFinite(until) ? until : 0);
+    }
+    const max = 256 * 1024;
+    if (res.status !== 200 || !res.body || Number(res.headers.get('content-length')) > max ||
+        !/^(?:application\/json|text\/javascript|application\/javascript)(?:;|$)/i.test(res.headers.get('content-type') || '')) {
+      await res.body?.cancel().catch(()=>{});
+      return null;
+    }
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of res.body) {
+      size += chunk.length;
+      if (size > max) return null;
+      chunks.push(chunk);
+    }
+    const data = JSON.parse(Buffer.concat(chunks,size).toString('utf8'));
+    if (!Array.isArray(data.results)) return null;
+    const match = storeMatch(data.results,q);
+    known.set(q,{match,until:now+(match ? 3600000 : 300000)});
+    if (known.size > 128) known.delete(known.keys().next().value);
+    return match;
+  }
+
+  return async title => {
+    const q = normalize(title);
+    if (!q) return '';
+    if (!pending.has(q)) {
+      pending.set(q,resolveTitle(q).catch(()=>null).finally(()=>pending.delete(q)));
+    }
+    const track = await pending.get(q);
+    const search = 'https://music.youtube.com/search?' + new URLSearchParams({q});
+    const youtube = await findVideo(q,track?.artist);
+    const lines = [];
+    if (track) lines.push(track.title + ' — ' + track.artist, '');
+    if (youtube) lines.push('Open on YouTube',youtube);
+    else lines.push('Search YouTube Music', search);
+    if (track) lines.push('', 'Open in Apple Music', track.link);
+    return lines.join('\n');
+  };
+}
+
 function queryMatches(tracks, input) {
   const q = normalize(input);
   if (!q) return [];
@@ -24,8 +127,15 @@ function queryMatches(tracks, input) {
   if (byName.length) return byName;
   const exact = tracks.filter(t => t.id === q);
   if (exact.length) return exact;
+  const folded = compact(q);
+  const bySpelling = tracks.filter(t => compact(t.title) === folded);
+  if (bySpelling.length) return bySpelling;
   const words = q.split(' ');
-  return tracks.filter(t => words.every(w => t.id.includes(w)));
+  // Also find O.M, O M and OM when someone includes the artist in the filename.
+  const key = s => s.replace(/\b([a-z]) ([a-z])\b/g, '$1$2');
+  const joined = key(q);
+  return tracks.filter(t => (' ' + key(t.id) + ' ').includes(' ' + joined + ' ') ||
+    words.every(w => w.length <= 2 ? t.id.split(' ').includes(w) : t.id.includes(w)));
 }
 
 function showTracks(tracks) {
@@ -114,7 +224,9 @@ export function createSongHandler({
   uploadDir = join(process.env.DATA_DIR || './data', 'uploads'),
   download = downloadMediaMessage,
   online = !/^(off|0|false|no)$/i.test(process.env.ONLINE_SEARCH || ''),
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  listenLinks = !/^(off|0|false|no)$/i.test(process.env.LISTEN_LINKS || ''),
+  youtubeSearch = !/^(off|0|false|no)$/i.test(process.env.YOUTUBE_SEARCH || '')
 } = {}) {
   const owner = phone(ownerNumber);
   const folders = [...new Set([resolve(songsDir), resolve(uploadDir)])];
@@ -122,12 +234,20 @@ export function createSongHandler({
   const recent = new Map();
   const commons = online ? createCommons(fetchImpl) : null;
   const searches = new Map();
+  const listen = online && listenLinks ? createListeningLinks(fetchImpl,createVideoSearch(youtubeSearch)) : null;
+  let importSession;
+  async function offerLinks(title, reply, reason) {
+    if (!listen || !normalize(title)) return reply(reason);
+    const links = await listen(title);
+    return reply(links + (reason ? '\n\n' + reason : ''));
+  }
 
   async function onlineRequest(sock, msg, command, input, reply) {
     if (!commons) return reply('Online search is disabled. Use .songs in our private chat.');
     const jid = msg.key.remoteJid;
     const choice = command === 'play' && /^#(\d+)$/.exec(input);
     let content;
+    let requestedTitle = input;
     try {
       let track;
       if (choice) {
@@ -138,7 +258,9 @@ export function createSongHandler({
         if (command === 'search') searches.delete(jid);
         const tracks = await commons.search(input);
         if (!tracks.length && normalize(input) === 'cached') return reply('There are no recently downloaded tracks in memory. Try .search freepd or use .songs privately.');
-        if (!tracks.length) return reply('No matching CC0 MP3 found. Try a shorter title or send your own MP3 privately with .save followed by its name.');
+        if (!tracks.length) return offerLinks(input, reply, listen ?
+          'For an MP3 reply, send a copy you can share in our private chat with .save followed by the title.' :
+          'No matching CC0 MP3 found. Try a shorter title or send your own MP3 privately with .save followed by its name.');
         if (command === 'search') {
           searches.set(jid, { tracks, time: Date.now() });
           if (searches.size > 32) searches.delete(searches.keys().next().value);
@@ -155,9 +277,12 @@ export function createSongHandler({
         }
         track = tracks[0];
       }
+      requestedTitle = track.title;
       content = await commons.temporaryMp3(track, inspectMp3);
     } catch (err) {
-      return reply(catalogMessage(err));
+      const reason = catalogMessage(err);
+      if (/^(cached|freepd)( \d+)?$/.test(normalize(input))) return reply(reason);
+      return offerLinks(requestedTitle, reply, reason);
     }
     // Delivery is outside the lookup error handler. Never retry an uncertain WhatsApp send.
     await sock.sendMessage(jid, content, { quoted: msg });
@@ -188,7 +313,7 @@ export function createSongHandler({
     if (!group && !/^\d+(?::\d+)?@(?:s\.whatsapp\.net|lid)$/.test(jid)) return false;
     const body = unwrap(msg.message);
     const text = body.conversation || body.extendedTextMessage?.text || body.documentMessage?.caption || '';
-    const match = /^\.(play|songs|save|search)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+    const match = /^\.(play|songs|save|search|listen|import)(?:\s+([\s\S]*))?$/i.exec(text.trim());
     const upload = !group && isMp3Upload(body);
     if (!match && !upload) return false;
     if (!await isOwner(sock, key, group, owner)) return false;
@@ -200,17 +325,55 @@ export function createSongHandler({
       recent.set(ref, { msg, time: Date.now() });
       if (recent.size > 8) recent.delete(recent.keys().next().value);
     }
-    if (!match) return false;
-    const command = match[1].toLowerCase();
-    const input = (match[2] ?? '').trim();
+    // Only a private, time-limited import that the owner explicitly enabled may
+    // save uncaptioned MP3 documents. Voice notes, group files and other DMs are ignored.
+    const filename = body.documentMessage?.fileName;
+    const importing = !match && upload && importSession?.jid === jid &&
+      importSession.until > Date.now() && !text.trim() && typeof filename === 'string' && /\.mp3$/i.test(filename);
+    if (!match && !importing) return false;
+    const command = importing ? 'save' : match[1].toLowerCase();
+    const input = importing ? filename.trim() : (match[2] ?? '').trim();
     const reply = async text => {
-      await sock.sendMessage(jid, { text }, { quoted: msg });
+      await sock.sendMessage(jid, { text, linkPreview: null }, { quoted: msg });
       return true;
     };
-    if (group && (command === 'save' || command === 'songs')) return reply('Use .' + command + ' in our private chat.');
+    if (group && ['save','songs','import'].includes(command)) return reply('Use .' + command + ' in our private chat.');
+    if (command === 'import') {
+      if (input.toLowerCase() === 'off') {
+        importSession = undefined;
+        return reply('MP3 import is off.');
+      }
+      if (input.toLowerCase() !== 'on') return reply('Send .import on to save MP3 documents for 10 minutes, or .import off to finish.');
+      importSession = {jid, until: Date.now() + 600000};
+      return reply('For 10 minutes, I will save MP3 documents you send here without captions. Use filenames as song titles. Only add music you can share. Send .import off to finish.');
+    }
     if (command === 'play' && !normalize(input)) return reply(HELP);
+    if ((command === 'play' || command === 'listen') && /^https?:/i.test(input)) {
+      const id = input.length <= 2048 && videoId(input);
+      if (!id) return reply('Use a song title or a valid HTTPS YouTube video link.');
+      // An owner can associate a private MP3 by putting [VIDEO_ID] in its filename.
+      if (command === 'play') {
+        try {
+          const tagged = (await catalog()).filter(t => t.title.endsWith('[' + id + ']') || t.title === id);
+          if (tagged.length > 1) return reply('Multiple saved tracks use this video ID. Send the full song name.');
+          if (tagged.length === 1) {
+            const check = await inspectMp3(tagged[0].path);
+            if (check.error) return reply(check.error);
+            await sock.sendMessage(jid,{audio:{url:tagged[0].path},mimetype:'audio/mpeg',ptt:false,seconds:check.seconds},{quoted:msg});
+            return true;
+          }
+        } catch {return reply('Could not send the matching MP3. Check the connection and file.');}
+      }
+      if (!listen) return reply('There is no saved file for that video ID. Listening links are switched off.');
+      return reply('Open on YouTube\n' + watchPage(id));
+    }
     if (input.length > 255 || /[\\/]/.test(input)) return reply('Use just the song title, without a link or folder name.');
 
+    if (command === 'listen') {
+      if (!listen) return reply('Listening links are switched off.');
+      if (!normalize(input)) return reply('Try .listen OM Special Duty');
+      return offerLinks(input,reply,'');
+    }
     if (command === 'search' && !normalize(input)) return reply('Try .search piano and choose a result with .play #1.');
     try {
       if (command === 'search' || (command === 'play' && /^#\d+$/.test(input))) {
@@ -223,12 +386,12 @@ export function createSongHandler({
         const source = upload ? msg : cached && Date.now() - cached.time < 600000 ? cached.msg : undefined;
         if (!source) return reply(SAVE_HELP);
         const title = input.normalize('NFC').replace(/\.mp3$/i, '').trim();
-        if (!normalize(title) || title.startsWith('.') || /[<>:"|?*\x00-\x1f\x7f]/.test(title)
+        if (!normalize(title) || title.startsWith('.') || title.endsWith('.') || /^#\d+$/.test(title) || /[<>:"|?*\x00-\x1f\x7f]/.test(title)
             || Buffer.byteLength(title) > 220) return reply('Use a short title, for example .save My Song');
-        if (tracks.some(t => t.id === normalize(title))) return reply('That name is taken. Choose a different title.');
+        if (tracks.some(t => t.id === normalize(title) || compact(t.id) === compact(title))) return reply('That name is taken. Choose a different title.');
         await mkdir(uploadDir, { recursive: true, mode: 0o700 });
         const result = await storeUpload(source, title, uploadDir, download);
-        return reply(result);
+        return reply(importing && result.startsWith('Saved.') ? 'Saved · ' + title : result);
       }
       const found = input ? queryMatches(tracks, input) : tracks;
       if (command === 'play' && !found.length && online) return await onlineRequest(sock, msg, command, input, reply);

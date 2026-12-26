@@ -28,13 +28,14 @@ async function fixture(t, pages, media = () => audio(), more = {}) {
   const requests = [];
   const sent = [];
   let id = 0;
-  const handle = createSongHandler({ownerNumber:owner, songsDir:dir, uploadDir:join(dir,'uploads'), online:true,
+  const handle = createSongHandler({ownerNumber:owner, songsDir:dir, uploadDir:join(dir,'uploads'), online:true, listenLinks:true,youtubeSearch:false,
     fetchImpl: async (address, options) => {
       const url = new URL(address);
       requests.push({url, options});
       if (url.hostname === 'commons.wikimedia.org') return Array.isArray(pages)
         ? Response.json({query:{pages}}) : pages(url);
       if (url.hostname === 'upload.wikimedia.org') return media(url);
+      if (url.hostname === 'itunes.apple.com') return Response.json({results:[]});
       throw new Error('unexpected network host');
     },
     ...more
@@ -104,8 +105,9 @@ test('only verified CC0 tracks with matching filenames on the fixed media host a
     recording('Blue Sky',3,{...cc,License:{value:'cc-by'}}),
     recording('Blue Sky',4,{...cc,LicenseUrl:{value:'https://example.org/cc0'}})]);
   await f.send('.play blue sky');
-  assert.equal(f.requests.length,1);
-  assert.match(f.sent[0].content.text,/No matching CC0/);
+  assert.deepEqual(f.requests.map(r=>r.url.hostname),['commons.wikimedia.org','itunes.apple.com']);
+  assert.equal(f.sent[0].content.audio,undefined);
+  assert.match(f.sent[0].content.text,/Search YouTube Music/);
 });
 
 test('numbered choices stay in their originating chat and search makes no audio download',async t=>{
@@ -137,20 +139,22 @@ test('invalid content, redirect responses, bad lengths and broken audio never re
     assert.equal(f.sent.length,1);
     assert.ok(f.sent[0].content.text);
     assert.equal(f.sent[0].content.audio,undefined);
-    assert.equal(f.requests.length,2);
+    assert.deepEqual(f.requests.map(r=>r.url.hostname),['commons.wikimedia.org','upload.wikimedia.org','itunes.apple.com']);
+    assert.match(f.sent[0].content.text,/Search YouTube Music/);
   }
 });
 
 test('no results, rate limits, disabled online lookup and network errors get clear replies',async t=>{
   for (const [res,re] of [
-    [()=>Response.json({batchcomplete:true}),/No matching/],
+    [()=>Response.json({batchcomplete:true}),/For an MP3 reply/],
     [()=>new Response('',{status:429}),/rate-limiting/],
     [()=>{throw new Error('network failure')},/could not be reached/]
   ]) {
     const f=await fixture(t,res);
     await f.send('.play Blue Sky');
     assert.match(f.sent[0].content.text,re);
-    assert.equal(f.requests.length,1);
+    assert.deepEqual(f.requests.map(r=>r.url.hostname),['commons.wikimedia.org','itunes.apple.com']);
+    assert.match(f.sent[0].content.text,/Search YouTube Music/);
   }
   const disabled=await fixture(t,[],undefined,{online:false});
   await disabled.send('.play Blue Sky');
