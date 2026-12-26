@@ -5,13 +5,15 @@ import { join } from 'node:path';
 import { prepareWAMessageMedia } from 'baileys';
 import { createSongHandler } from './play.mjs';
 
+const title = process.argv.includes('--backup') ? 'Connecting Rainbows' : 'Emotional Piano';
+console.log('Checking a CC0 recording:', title);
 const dir = await mkdtemp(join(tmpdir(), 'wa-play-check-'));
 try {
   const ownerNumber = '15550100001';
   const handle = createSongHandler({ ownerNumber, online: true, songsDir: dir, uploadDir: dir });
   const msg = {
     key: { remoteJid: '1201111111@g.us', participant: ownerNumber + '@s.whatsapp.net', id: 'OFFLINE-TEST' },
-    message: { conversation: '.play Emotional Piano' }
+    message: { conversation: '.play ' + title }
   };
   let prepared = false;
   const socket = {

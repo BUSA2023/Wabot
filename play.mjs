@@ -137,6 +137,7 @@ export function createSongHandler({
       } else {
         if (command === 'search') searches.delete(jid);
         const tracks = await commons.search(input);
+        if (!tracks.length && normalize(input) === 'cached') return reply('There are no recently downloaded tracks in memory. Try .search freepd or use .songs privately.');
         if (!tracks.length) return reply('No matching CC0 MP3 found. Try a shorter title or send your own MP3 privately with .save followed by its name.');
         if (command === 'search') {
           searches.set(jid, { tracks, time: Date.now() });
@@ -145,7 +146,12 @@ export function createSongHandler({
             const time = Math.floor(t.duration / 60) + ':' + String(t.duration % 60).padStart(2, '0');
             return (i + 1) + '. ' + t.title + ' (' + time + ')';
           });
-          return reply('Wikimedia Commons · CC0\n' + lines.join('\n') + '\n\nSend .play #1 for the first result. Choices expire in 5 minutes.');
+          const heading = normalize(input) === 'cached' ? 'Recently downloaded' :
+            tracks.every(t => t.provider === 'FreePD') ? 'FreePD' : 'Online catalog';
+          const browse = /^freepd(?: (\d+))?$/.exec(normalize(input));
+          const page = Number(browse?.[1] || 1);
+          const more = browse && page < 10 ? '\nNext page · .search freepd ' + (page+1) : '';
+          return reply(heading + ' · CC0\n' + lines.join('\n') + '\n\nSend .play #1 for the first result. Choices expire in 5 minutes.' + more);
         }
         track = tracks[0];
       }

@@ -1,12 +1,33 @@
-# WA RadioBot 2 · Automatic MP3 search
+# WA RadioBot 2.1 · Automatic MP3 search
 
-**Try `.play Emotional Piano` from the owner phone.** Once connected, the bot checks your saved MP3s first. If there is no local match, it searches Wikimedia Commons by title, downloads an eligible MP3, and replies with an audio player in the same WhatsApp chat. In a group, everyone sees it. The bot must be a member with permission to post.
+**If the old bot replies “The catalog is rate-limiting requests”, update the two files below.** Version 2.1 reports the affected provider, search or download step, and the wait before a new request. You can use cached tracks, a separate FreePD catalog, and private MP3s while Wikimedia is busy.
 
-No music API key or manual upload is required for online results. Online search only covers recordings marked [CC0](https://creativecommons.org/publicdomain/zero/1.0/) with an available MP3. It cannot find every song. The example [Emotional Piano by triangelx](https://commons.wikimedia.org/wiki/File:Emotional_piano.wav) is a short recording for testing.
+## Upgrade on Render
 
-## Already using version 1?
+1. In the GitHub repository used by Render, replace `commons.mjs` and `play.mjs` together in the same folder as `bot.mjs`. Commit both in one change. Keep your existing environment variables, local music and private login data. There are no new dependencies. The two-file update keeps the old version number in the npm startup banner.
+2. If Render auto-deploy is enabled, wait for that deploy. Otherwise, use **Manual Deploy → Deploy latest commit** once. On a free service, a deploy can erase session data and uploaded MP3s. Keep copies of your music and be ready to pair the bot phone again.
+3. When the logs show “WhatsApp connected”, send `.play Connecting Rainbows` from the owner account. This track uses the FreePD catalog, independent of Wikimedia. Then try `.search cached` and `.play #1` in the same chat to check replay from memory.
 
-Stop the bot. Copy both `play.mjs` and `commons.mjs` from this ZIP into your bot folder, replacing the old `play.mjs`. Leave your existing `.env`, `data` and `songs` folders intact. Start it again. On Render, deploy the two files together. Check storage before redeploying because a free service can lose its local session. The previous Node dependencies still work.
+For a new installation, follow the standalone setup below. No music API key is required.
+
+## While a service is busy
+
+| Command | How to use it |
+| --- | --- |
+| `.search freepd` | Browse the first five backup titles without making a network request |
+| `.search freepd 2` | Browse a different page. Pages 1–10 cover 49 recordings |
+| `.play #1` | Send the first result in the same chat within five minutes |
+| `.play Connecting Rainbows` | Download that exact title from Internet Archive the first time |
+| `.search cached` | See up to five recent downloads still in memory |
+| `.songs` | List private MP3s in a direct chat |
+
+The bot only offers matching titles. If a requested song is unavailable, pick another title or send an MP3 that you have permission to share. Automatic online search covers recordings marked CC0. The backup catalog contains selected FreePD recordings from the [Internet Archive collection](https://archive.org/details/abook-music-freepd-cc0). The bot checks each download for file size, MP3 format and expected duration.
+
+**Wait times.** When a provider returns HTTP 429 or 503, the bot respects its Retry-After value. It retries a short wait of up to six seconds once. A longer wait is shown in the chat. Without a usable value, the bot starts at 30 seconds and increases the wait after repeated limits up to 15 minutes. During a pause, new requests to that provider are held back. Other providers remain independent. A first-time download still requires the relevant provider to be online.
+
+**Storage.** The bot keeps up to 32 MiB or 64 checked online tracks in memory for up to 24 hours. Older entries may be evicted sooner. It reuses search results for 30 minutes and empty results for two minutes. A restart or redeploy clears the cache. No tracks from previous versions are recovered. Private songs saved with `.save` use the configured storage directory.
+
+**Privacy.** The bot sends normalized titles to Wikimedia Commons when an online lookup is needed. Exact matches in the backup list use a fixed Internet Archive file address. The public project URL in the User-Agent identifies the bot to providers. It defaults to the GitHub URL from the Render logs. Set `WIKIMEDIA_CONTACT` to another public HTTPS project URL if appropriate. No phone numbers, session details or WhatsApp chat IDs are included in search requests. Use `ONLINE_SEARCH=off` for local MP3s only.
 
 ## WhatsApp commands
 
@@ -19,9 +40,7 @@ Stop the bot. Copy both `play.mjs` and `commons.mjs` from this ZIP into your bot
 | `.songs` or `.songs sky` | Private | Lists up to 10 saved tracks, optionally filtered |
 | `.save Morning Sky` | Private | Saves an MP3 that you attach or reply to |
 
-An exact local title wins, then a unique partial local match. Multiple local matches return a list so you can choose the full name. Use `.search` to go straight to the online catalog. An exact online title ranks first, followed by titles starting with your phrase, then other phrase matches. For a different version, use `.search` and choose its number.
-
-**Privacy and storage.** Online lookups send the normalized title to Wikimedia Commons. The bot excludes chat IDs, owner details and other message contents. Online files are checked for MP3 format, size and duration. The temporary file is removed before sending. Nothing is added permanently to your library unless you save it yourself. The app limits files to 16 MiB and online matches to recordings of at least 10 seconds. It accepts title searches only. Set `ONLINE_SEARCH=off` to keep every lookup local.
+An exact local title wins, followed by a unique partial local match. For a different version, use `.search` followed by the title and pick its number. For a normal play request, a previously downloaded full title or an exact FreePD title is tried before Wikimedia. A failed or paused search uses matching cached or FreePD titles where available. The app limits files to 16 MiB each. Wikimedia recordings must be at least ten seconds long and have a [CC0 dedication](https://creativecommons.org/publicdomain/zero/1.0/).
 
 ## Choose one way to connect
 
@@ -64,7 +83,7 @@ sock.ev.on('messages.upsert', async event => {
 })
 ```
 
-If your handler processes one message per function, use `return` in place of `continue`. Use just one listener for this feature. Keep your existing entry file, dependencies and session. Restart and try `.play Emotional Piano` from the owner account.
+If your handler processes one message per function, use `return` in place of `continue`. Use just one listener for this feature. Keep your existing entry file, dependencies and session. Restart and try `.play Connecting Rainbows` from the owner account.
 
 ### B · Start the standalone version
 
@@ -89,7 +108,7 @@ npm start
 ```
 
 3. On the **bot phone**, go to WhatsApp → Linked devices → Link a device → Link with phone number instead. Enter the code shown in your private terminal. Never forward the code or share the session database. If the code expires, restart the program to request a new one.
-4. Wait for “WhatsApp connected”. Keep the process running. Send `.play Emotional Piano` from the **owner phone** to test automatic delivery. If you change settings, restart the process. You can add music while the bot runs.
+4. Wait for “WhatsApp connected”. Keep the process running. Send `.play Connecting Rainbows` from the **owner phone** to test automatic delivery. If you change settings, restart the process. You can add music while the bot runs.
 
 ### Optional · Add a private song
 
@@ -122,9 +141,9 @@ Open **Live Simulator & Player**, choose **Select MP3s**, select your own files,
 ### Checks
 
 - If the bot ignores you, confirm the two numbers, the owner account and the bot's group membership. Test in a DM first. If WhatsApp provides only an unmapped private identifier, the command is ignored until the owner can be verified.
-- To check online access separately, run `npm run check:online` after `npm ci` in this ZIP. This downloads the CC0 example, prepares the audio and simulates sending it. It needs no login. If it fails, check outbound HTTPS access to commons.wikimedia.org and upload.wikimedia.org.
+- To check online access separately, run `npm run check:online` after `npm ci` in this ZIP. This tests the [CC0 Emotional Piano sample](https://commons.wikimedia.org/wiki/File:Emotional_piano.wav) from Wikimedia. Use `npm run check:online -- --backup` for FreePD. Wait for any active cooldown to end before testing the affected provider. Neither command uses your WhatsApp login.
 - If a saved song is missing, type `.songs` privately. Use the exact saved title or send the MP3 again. A file renamed from another format to .mp3 must be converted to MP3 first.
 - Keep `.env`, `data/`, personal music and database files out of public repositories. If logged out, stop the bot and move only the old session database and its companion files to a private backup before pairing again. Keep the uploads folder.
-- `npm test` uses silent MP3s, test search results and a mock upload. Neither test command sends a WhatsApp message. No credentials are bundled.
+- `npm test` uses silent MP3s, test search results and a mock upload. No test command sends a WhatsApp message. No credentials are bundled.
 
 [Baileys pairing guide](https://baileys.wiki/authentication/pairing-code) · [Media messages](https://baileys.wiki/messaging/media-messages) · [Render disks](https://render.com/docs/disks)

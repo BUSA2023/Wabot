@@ -24,7 +24,7 @@ export function bindBot(sock, auth, botNumber, handleSong, log = console.log) {
   }));
   sock.ev.on('connection.update', async ({ connection, qr, lastDisconnect, passkeyRequired }) => {
     if (passkeyRequired) log('WhatsApp requested a passkey. This pairing cannot complete automatically.');
-    if (connection === 'open') log('WhatsApp connected. Send .play Emotional Piano from the owner account.');
+    if (connection === 'open') log('WhatsApp connected. Send .play Connecting Rainbows from the owner account.');
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) log('Logged out. Stop the process, move the old session aside and pair again.');

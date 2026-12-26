@@ -1,6 +1,6 @@
 {
   "name": "wa-radio-play",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Owner-only WhatsApp MP3 requests with automatic CC0 search",
