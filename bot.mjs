@@ -7,10 +7,18 @@ import {
 } from 'baileys';
 import { createSongHandler, phone } from './play.mjs';
 
+import { createPairing, diagnose } from './pairing.mjs';
 import { openSession } from './session.mjs';
 
-export function healthServer() {
-  return createServer((req, res) => {
+export function healthServer(pairing) {
+  return createServer(async (req, res) => {
+    try {
+      if (pairing && await pairing.serve(req, res)) return;
+    } catch {
+      res.writeHead(503, { 'Cache-Control': 'no-store' });
+      res.end('Pairing unavailable.');
+      return;
+    }
     const ok = ['GET', 'HEAD'].includes(req.method) && ['/', '/ping'].includes(req.url);
     res.writeHead(ok ? 200 : 404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(ok ? 'WA RadioBot process running\n' : 'Not found\n');
@@ -18,13 +26,31 @@ export function healthServer() {
 }
 
 // Separate startup from connection so the adapter can be verified completely offline.
-export function bindBot(sock, auth, botNumber, handleSong, log = console.log) {
-  let requested = false;
+export function bindBot(sock, auth, botNumber, handleSong, log = console.log,
+    pairing = createPairing({ log }), onMismatch = () => sock.destroy()) {
+  let rejected = false;
+  function wrongAccount() {
+    const id = auth.state.creds.me?.id?.split(/[:@]/)[0];
+    if (!rejected && id && id !== botNumber) {
+      rejected = true;
+      pairing.finish();
+      log('Wrong WhatsApp account. Unlink this device and scan with BOT_NUMBER.');
+      void onMismatch();
+    }
+    return rejected;
+  }
   let pending = Promise.resolve();
-  sock.ev.on('creds.update', () => auth.saveCreds().catch(() => {
-    log('Session save failed. Check the configured session store.');
-  }));
-  sock.ev.on('connection.update', async ({ connection, qr, lastDisconnect, passkeyRequired }) => {
+  sock.ev.on('creds.update', () => {
+    if (wrongAccount()) return;
+    if (auth.state.creds.account) pairing.finish();
+    return auth.saveCreds().catch(() => {
+      log('Session save failed. Check the configured session store.');
+    });
+  });
+  sock.ev.on('connection.update', async event => {
+    if (wrongAccount()) return;
+    const { connection, lastDisconnect, passkeyRequired } = event;
+    const action = pairing.update(event, sock, auth, botNumber);
     if (passkeyRequired) log('WhatsApp requested a passkey. This pairing cannot complete automatically.');
     if (connection === 'open') {
       try {
@@ -41,17 +67,10 @@ export function bindBot(sock, auth, botNumber, handleSong, log = console.log) {
       else if (code === DisconnectReason.connectionReplaced) log('Another connection replaced this one. Use one running instance.');
       else if (code !== DisconnectReason.restartRequired) log('WhatsApp disconnected. Status ' + (code ?? 'unknown'));
     }
-    if (!qr || requested || auth.state.creds.account) return;
-    requested = true;
-    try {
-      const code = await sock.requestPairingCode(botNumber);
-      log('Private pairing code for the bot phone (never share): ' + code);
-    } catch {
-      log('Pairing code request failed. Check BOT_NUMBER, then restart after a short wait.');
-    }
+    return action;
   });
   sock.ev.on('messages.upsert', event => {
-    if (event.type !== 'notify' || event.requestId != null) return;
+    if (rejected || event.type !== 'notify' || event.requestId != null) return;
     for (const msg of event.messages) {
       // Preserve the order of an upload followed by a save or play request.
       pending = pending.then(() => handleSong(sock, msg)).catch(() => {
@@ -67,6 +86,7 @@ async function main() {
   const ownerNumber = phone(process.env.OWNER_NUMBER);
   const botNumber = phone(process.env.BOT_NUMBER, 'BOT_NUMBER');
   if (botNumber === ownerNumber) throw new Error('The bot and owner must use two different WhatsApp numbers.');
+  const pairing = createPairing({ token: process.env.PAIRING_TOKEN });
   const dir = resolve(process.env.DATA_DIR || './data');
   await mkdir(dir, { recursive: true, mode: 0o700 });
   let stopping = false;
@@ -86,23 +106,27 @@ async function main() {
   } else {
     console.log('Using local SQLite. On Render use a persistent disk or set DATABASE_URL and SESSION_DATA to retain login.');
   }
+  if (auth.state.creds.account) pairing.finish();
+  else if (process.env.PAIRING_TOKEN) console.log('Private pairing enabled at /pair over HTTPS.');
   const logger = DEFAULT_CONNECTION_CONFIG.logger.child({}, { level: 'silent' });
   const sock = makeWASocket({
     auth: auth.state,
     autoConnect: false,
+    reconnect: pairing.reconnect,
     browser: Browsers.ubuntu('Chrome'),
     markOnlineOnConnect: false,
     syncFullHistory: false,
     enableRecentMessageCache: true,
     logger
   });
-  bindBot(sock, auth, botNumber, createSongHandler({ ownerNumber }));
-  const server = healthServer();
+  bindBot(sock, auth, botNumber, createSongHandler({ ownerNumber }), console.log, pairing, stop);
+  const server = healthServer(pairing);
   const port = Number(process.env.PORT || 3000);
   server.listen(port, process.env.PORT ? '0.0.0.0' : '127.0.0.1', () => console.log('Health check on port ' + port + ' at /ping'));
   async function stop() {
     if (stopping) return;
     stopping = true;
+    pairing.finish();
     server.close();
     try { await sock.destroy(); }
     finally { await auth.close(); }
@@ -111,9 +135,15 @@ async function main() {
   process.once('SIGTERM', stop);
   try {
     await sock.connect();
-  } catch {
+  } catch (err) {
     if (!stopping) {
-      console.error('Connection stopped. Verify the network and pairing, then restart.');
+      console.error('Connection stopped. ' + diagnose(err).message);
+      // A process restart would bypass the retry budget on Render.
+      if (!auth.state.creds.account) {
+        pairing.stop();
+        console.error('Pairing stopped. Check BOT_NUMBER and the preceding status before a manual restart.');
+        return;
+      }
       process.exitCode = 1;
       await stop();
     }

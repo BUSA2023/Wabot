@@ -1,5 +1,7 @@
 # WA RadioBot 2.3 · Keep your WhatsApp login on Render
 
+For the private QR and phone code update, follow [PAIRING.md](PAIRING.md) first.
+
 Start here if you already use the standalone bot. The previous `.play`, `.listen`, `.save` and `.import` commands are unchanged. This update saves WhatsApp credentials and changing device keys in an encrypted PostgreSQL database. The bot reloads them when a new instance starts.
 
 ## Set up once on Render
@@ -13,9 +15,9 @@ Start here if you already use the standalone bot. The previous `.play`, `.listen
 | `DATABASE_URL` | The full PostgreSQL connection string copied from Connect |
 | `SESSION_DATA` | The private key from the offline page. Keep it unchanged |
 
-4. **Update your GitHub project.** For the previous standalone v2.2, replace `bot.mjs`, `package.json` and `package-lock.json` and add `session.mjs` in the same folder. For v2.0 or v2.1, upload the complete extracted project into the repository root. Keep your actual `.env`, music and authentication files private. The offline key page does not have to be uploaded.
+4. **Update your GitHub project.** For the previous standalone v2.2, replace `bot.mjs`, `package.json` and `package-lock.json` and add `session.mjs` and `pairing.mjs` in the same folder. For v2.0 or v2.1, upload the complete extracted project into the repository root. Keep your actual `.env`, music and authentication files private. The offline key page does not have to be uploaded.
 5. **Deploy one instance.** Use Node 24, **Build Command** `npm run build:render`, **Start Command** `npm start` and health path `/ping`. Deploy the latest commit if auto-deploy is off. If your previous database is accessible, see the migration instructions below before starting.
-6. **Pair once if requested.** In your private Render logs, find the bot phone pairing code. On the bot phone go to WhatsApp → Linked devices → Link a device → Link with phone number instead. Enter the code there. Wait for “WhatsApp connected. Login saved in encrypted PostgreSQL storage.” Only use logs you control.
+6. **Pair once if requested.** If you set `PAIRING_TOKEN`, open the private HTTPS `/pair` page and scan the QR or read the code. Otherwise find the code in private Render logs. On the bot phone go to WhatsApp → Linked devices → Link a device → Link with phone number instead. Enter the code there. Wait for “WhatsApp connected. Login saved in encrypted PostgreSQL storage.” Only use logs you control.
 7. **Verify recovery.** Restart the service once. Look for “Saved PostgreSQL session restored. Connecting to WhatsApp.” followed by “WhatsApp connected.” Test `.play` from your owner account. You can change the code or redeploy without generating another key.
 
 ### Existing session and recovery
@@ -158,7 +160,7 @@ Only the owner can run these commands. The bot sends the MP3 without re-encoding
 
 ### Render setup for the standalone version
 
-Use the folder containing `package.json` as the root of a Node web service. Keep the source private. Set Node to 24, build command to `npm run build:render`, start command to `npm start`, and health path to `/ping`. Set `OWNER_NUMBER` and `BOT_NUMBER` in Environment. Render provides the port. The pairing code appears in server logs, so restrict log access. Run one instance.
+Use the folder containing `package.json` as the root of a Node web service. Keep the source private. Set Node to 24, build command to `npm run build:render`, start command to `npm start`, and health path to `/ping`. Set `OWNER_NUMBER` and `BOT_NUMBER` in Environment. Render provides the port. Restrict log access. Without `PAIRING_TOKEN`, the pairing code appears in server logs. Run one instance.
 
 For lasting local storage of uploaded MP3s and optional SQLite sessions, mount a persistent disk, for example at `/var/data`, and set `DATA_DIR=/var/data/wa-radio`. PostgreSQL mode keeps the session in the database. SQLite mode keeps it on this disk. Keep the session private. No public route serves these files. The `/ping` response confirms the web process is running. Check the connection message in the logs for WhatsApp status.
 
