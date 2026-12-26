@@ -1,6 +1,16 @@
+import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 import { defaultReconnectPolicy, DisconnectReason } from 'baileys';
 import QRCode from 'qrcode';
+
+const page = readFileSync(new URL('./link.html', import.meta.url));
+const client = readFileSync(new URL('./link.js', import.meta.url));
+const headers = {
+  'Cache-Control':'private, no-store', 'Referrer-Policy':'no-referrer',
+  'X-Content-Type-Options':'nosniff', 'X-Frame-Options':'DENY',
+  'Cross-Origin-Resource-Policy':'same-origin', 'X-Robots-Tag':'noindex',
+  'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+};
 
 // Baileys puts the WhatsApp IQ error number in Boom.data. The outer
 // status may simply be 500. Never serialize arbitrary server text or JIDs.
@@ -27,7 +37,10 @@ export function diagnose(error) {
 export function createPairing({ token, log = console.log, now = Date.now } = {}) {
   if (token !== undefined && (!/^[a-f0-9]{64}$/i.test(token) || token.toLowerCase() === process.env.SESSION_DATA?.trim().toLowerCase()))
     throw new Error('Generate a separate random 64-hex PAIRING_TOKEN. Never reuse SESSION_DATA.');
-  const expected = token && Buffer.from('Basic ' + Buffer.from('bot:' + token).toString('base64'));
+  const expected = token && Buffer.from('Bearer ' + token);
+  let start, phoneRequest, qrImage, nextStart = 0;
+  let stage = 'idle', backend, saved = false;
+  let nextCode = 0;
   let attempts = 0, epoch = 0, timer, busy = false, blocked = false, limited = false;
   let qr = '', code = '', issued = 0, finished = false, stopped = false;
 
@@ -37,10 +50,25 @@ export function createPairing({ token, log = console.log, now = Date.now } = {})
     timer = undefined;
     busy = false;
     qr = code = '';
+    phoneRequest = qrImage = undefined;
   }
 
   function finish() {
+    if (!finished) stage = 'linking';
     finished = true;
+    clearWindow();
+  }
+
+  // Opening the public page or polling status must never spend a pairing attempt.
+  function configure(connect, store) {
+    start = connect;
+    backend = store;
+  }
+
+  function stop(retry = false) {
+    stopped = true;
+    if (stage !== 'passkey') stage = retry && !finished ? 'expired' : 'stopped';
+    nextStart = now() + 15000;
     clearWindow();
   }
 
@@ -49,6 +77,7 @@ export function createPairing({ token, log = console.log, now = Date.now } = {})
     const current = epoch;
     busy = true;
     attempts++;
+    nextCode = now() + 60000;
     try {
       const value = await sock.requestPairingCode(number);
       if (current !== epoch || auth.state.creds.account) return;
@@ -64,8 +93,8 @@ export function createPairing({ token, log = console.log, now = Date.now } = {})
       blocked = !issue.retry || attempts >= 3;
       const delay = attempts === 1 ? 30 : 60;
       log('Pairing request ' + attempts + '/3 failed. ' + issue.message +
-        (blocked ? ' Phone code retries stopped.' : ' Retrying in ' + delay + ' seconds.'));
-      if (!blocked) {
+        (blocked ? ' Phone code retries stopped.' : expected ? ' Use the QR or try again later.' : ' Retrying in ' + delay + ' seconds.'));
+      if (!blocked && !expected) {
         timer = setTimeout(() => {
           timer = undefined;
           if (current === epoch) void request(sock, auth, number);
@@ -78,62 +107,90 @@ export function createPairing({ token, log = console.log, now = Date.now } = {})
   }
 
   async function update(event, sock, auth, number) {
-    if (event.connection === 'open' || event.isNewLogin || event.passkeyRequired || auth.state.creds.account)
-      return finish();
-    if (event.connection === 'close') return clearWindow();
-    if (event.connection === 'connecting') clearWindow();
-    if (!event.qr || finished || stopped) return;
+    if (event.passkeyRequired) {
+      finish();
+      stage = 'passkey';
+      return;
+    }
+    if (event.isNewLogin || auth.state.creds.account || event.connection === 'open') finish();
+    if (event.connection === 'open') {
+      stage = 'saving';
+      return;
+    }
+    if (event.connection === 'close' || event.connection === 'connecting') {
+      clearWindow();
+      if (stage !== 'passkey') stage = finished ? 'linking' : 'connecting';
+    }
+    if (event.connection === 'close' || !event.qr || finished || stopped) return;
+    stage = 'qr';
     qr = event.qr;
-    // QR rotation alone does not invalidate a working phone code.
+    qrImage = undefined;
     if (code && now() - issued >= 120000) code = '';
+    if (expected) {
+      phoneRequest = () => request(sock, auth, number);
+      return;
+    }
     await request(sock, auth, number);
   }
 
+  function recordSave(success) {
+    if (stage !== 'saving') return;
+    saved = success;
+    stage = 'connected';
+  }
+
   function reconnect(info) {
-    if (finished || info.statusCode === DisconnectReason.restartRequired) return defaultReconnectPolicy(info);
+    if (finished || info.statusCode === DisconnectReason.restartRequired) {
+      const delay = defaultReconnectPolicy(info);
+      if (delay === false && stage !== 'passkey') stop();
+      return delay;
+    }
+    // When the page controls pairing, wait for an explicit retry after expiry.
+    if (expected) return false;
     clearWindow();
     if (limited || info.attempt > 2 || ![408, 428, 503].includes(info.statusCode) ||
-        (!expected && (blocked || attempts >= 3))) return false;
+        blocked || attempts >= 3) return false;
     const seconds = 60 * info.attempt;
     log('Pairing window closed. Reconnecting in ' + seconds + ' seconds.');
     return seconds * 1000;
   }
 
   async function serve(req, res) {
-    if (!expected || finished || req.url !== '/pair' || req.method !== 'GET') return false;
+    if (!expected) return false;
     const local = ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
     if (!req.socket.encrypted && req.headers['x-forwarded-proto'] !== 'https' && !local) return false;
-    const headers = {
-      'Cache-Control':'private, no-store', 'Referrer-Policy':'no-referrer',
-      'X-Content-Type-Options':'nosniff', 'X-Frame-Options':'DENY',
-      'Content-Security-Policy':"default-src 'none'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-    };
+    function send(status, type, body) {
+      res.writeHead(status, { ...headers, 'Content-Type':type + '; charset=utf-8' });
+      res.end(body);
+      return true;
+    }
+    if (['GET','HEAD'].includes(req.method)) {
+      if (req.url === '/' || req.url === '/pair') return send(200, 'text/html', page);
+      if (req.url === '/link.js') return send(200, 'text/javascript', client);
+    }
+    const action = req.method + ' ' + req.url;
+    if (!['GET /pair/status','POST /pair/start','POST /pair/code'].includes(action)) return false;
     const supplied = Buffer.from(req.headers.authorization ?? '');
-    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
-      res.writeHead(401, { ...headers, 'WWW-Authenticate':'Basic realm="Wabot pairing"' });
-      res.end();
-      return true;
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+      return send(401, 'text/plain', 'Unauthorized');
+    if (action === 'POST /pair/start' && start && !finished &&
+        ['idle','expired'].includes(stage) && now() >= nextStart) {
+      stage = 'connecting';
+      stopped = false;
+      void Promise.resolve().then(start).catch(() => stop());
     }
+    const canRequest = () => !!phoneRequest && !code && !busy && !blocked && attempts < 3 && now() >= nextCode;
+    if (action === 'POST /pair/code' && canRequest()) void phoneRequest();
     const snapshot = qr;
-    const image = snapshot ? await QRCode.toDataURL(snapshot, { width: 320, margin: 4 }) : '';
-    if (finished || snapshot !== qr) {
-      res.writeHead(409, headers);
-      res.end('Pairing changed. Refresh the page.');
-      return true;
-    }
-    const activeCode = code && now() - issued < 120000;
-    const status = stopped ? 'Pairing stopped. Check private Render logs.' :
-      limited ? 'Phone code requests paused by WhatsApp.' :
-      blocked || attempts >= 3 ? 'No more phone code attempts in this session.' : 'Waiting for a phone code.';
-    res.writeHead(200, { ...headers, 'Content-Type':'text/html; charset=utf-8' });
-    res.end('<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">' +
-      (stopped ? '' : '<meta http-equiv="refresh" content="8">') +
-      '<title>Wabot pairing</title><h1>Link your bot phone</h1>' +
-      '<p>WhatsApp → Linked devices → Link a device</p>' +
-      (image ? '<img alt="WhatsApp linking QR" src="' + image + '">' : '<p>Waiting for QR.</p>') +
-      (activeCode ? '<p>Or choose “Link with phone number instead”</p><h2>' + code + '</h2>' : '<p>' + status + '</p>') +
-      '<p>Keep this page private. Close it after linking.</p>');
-    return true;
+    if (snapshot) qrImage ??= QRCode.toDataURL(snapshot, { width: 360, margin: 4 });
+    const image = snapshot ? await qrImage : undefined;
+    if (snapshot !== qr) return send(409, 'text/plain', 'Refresh');
+    return send(200, 'application/json', JSON.stringify({
+      stage, backend, saved: stage === 'connected' && saved,
+      image, code: code && now() - issued < 120000 ? code : undefined,
+      canRequest: canRequest(), limited,
+      wait: Math.max(0, Math.ceil((nextStart - now()) / 1000))
+    }));
   }
-  return { update, reconnect, serve, finish, stop() { stopped = true; clearWindow(); } };
+  return { update, reconnect, serve, finish, stop, configure, recordSave };
 }

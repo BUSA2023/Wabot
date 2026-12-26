@@ -55,9 +55,13 @@ export function bindBot(sock, auth, botNumber, handleSong, log = console.log,
     if (connection === 'open') {
       try {
         await auth.saveCreds();
+        pairing.recordSave(true);
         log(auth.backend === 'postgres' ? 'WhatsApp connected. Login saved in encrypted PostgreSQL storage.' :
           'WhatsApp connected. Login saved in local SQLite storage.');
-      } catch { log('WhatsApp connected, but the login could not be saved.'); }
+      } catch {
+        pairing.recordSave(false);
+        log('WhatsApp connected, but the login could not be saved.');
+      }
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
@@ -107,7 +111,7 @@ async function main() {
     console.log('Using local SQLite. On Render use a persistent disk or set DATABASE_URL and SESSION_DATA to retain login.');
   }
   if (auth.state.creds.account) pairing.finish();
-  else if (process.env.PAIRING_TOKEN) console.log('Private pairing enabled at /pair over HTTPS.');
+  else if (process.env.PAIRING_TOKEN) console.log('Private WhatsApp pairing ready at / over HTTPS.');
   const logger = DEFAULT_CONNECTION_CONFIG.logger.child({}, { level: 'silent' });
   const sock = makeWASocket({
     auth: auth.state,
@@ -120,6 +124,7 @@ async function main() {
     logger
   });
   bindBot(sock, auth, botNumber, createSongHandler({ ownerNumber }), console.log, pairing, stop);
+  pairing.configure(connect, auth.backend);
   const server = healthServer(pairing);
   const port = Number(process.env.PORT || 3000);
   server.listen(port, process.env.PORT ? '0.0.0.0' : '127.0.0.1', () => console.log('Health check on port ' + port + ' at /ping'));
@@ -133,21 +138,31 @@ async function main() {
   }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  try {
-    await sock.connect();
-  } catch (err) {
-    if (!stopping) {
-      console.error('Connection stopped. ' + diagnose(err).message);
-      // A process restart would bypass the retry budget on Render.
+  async function connect() {
+    try {
+      const creds = auth.state.creds;
+      // A previous, unfinished phone-code request can leave a placeholder ID.
+      // Baileys needs it absent to accept QR secret refreshes on a fresh attempt.
+      if (process.env.PAIRING_TOKEN && creds.pairingCode && !creds.account && !creds.signalIdentities?.length) {
+        delete creds.me;
+        delete creds.pairingCode;
+      }
+      await sock.connect();
+    } catch (err) {
+      if (stopping) return;
+      const issue = diagnose(err);
+      console.error('Connection stopped. ' + issue.message);
       if (!auth.state.creds.account) {
-        pairing.stop();
-        console.error('Pairing stopped. Check BOT_NUMBER and the preceding status before a manual restart.');
+        pairing.stop(issue.retry);
         return;
       }
-      process.exitCode = 1;
-      await stop();
+      // Do not restart-loop after logout, a revoked link or an account conflict.
+      pairing.stop();
+      console.error('Saved login disconnected. Check the WhatsApp status above.');
     }
   }
+  // A saved login always reconnects on boot, even when nobody opens the page.
+  if (auth.state.creds.account || !process.env.PAIRING_TOKEN) await connect();
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -101,43 +101,117 @@ test('QR scan by another account stops before saving it',async()=>{
   assert.doesNotMatch(f.logs.join(),/155501/);
 });
 
-test('pairing page requires a distinct password and goes away on successful linking',async t=>{
-  assert.throws(()=>createPairing({token:'short'}),/PAIRING_TOKEN/);
+async function dashboard(t, request, options = {}) {
   const token = randomBytes(32).toString('hex');
-  const f = fixture(async()=> 'TESTCODE',{token});
-  const server = healthServer(f.pairing).listen(0,'127.0.0.1');
-  t.after(()=>server.close());
-  await once(server,'listening');
+  const f = fixture(request, {token,...options});
+  const server = healthServer(f.pairing).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
   const base = 'http://127.0.0.1:' + server.address().port;
-  const options = {headers:{Authorization:'Basic '+Buffer.from('bot:'+token).toString('base64')}};
+  const call = (path, auth = token) => fetch(base + '/pair/' + path, {
+    method: path === 'status' ? 'GET' : 'POST',
+    headers: {Authorization:'Bearer ' + auth}
+  });
+  const read = async (path = 'status') => (await call(path)).json();
+  return {...f, base, call, read, token};
+}
+
+test('public landing page and /ping never reveal QR, login or token or start a connection',async t=>{
+  assert.throws(()=>createPairing({token:'short'}),/PAIRING_TOKEN/);
+  const f = await dashboard(t,async()=> 'TESTCODE');
+  let starts = 0;
+  f.pairing.configure(() => starts++, 'postgres');
+  for (const action of ['start','status','code']) {
+    assert.equal((await f.call(action,'incorrect')).status,401);
+    assert.equal((await fetch(f.base+'/pair/'+action, {method:action==='status'?'GET':'POST'})).status,401);
+  }
+  assert.equal((await fetch(f.base+'/pair?token=anything')).status,404);
+  assert.equal((await fetch(f.base+'/pair/start')).status,404);
+  assert.equal((await f.read()).stage,'idle');
+  assert.equal(starts,0);
+  await Promise.all([f.read('start'), f.read('start')]);
+  assert.equal(starts,1);
   await f.update({qr:'private-qr'});
-  assert.equal((await fetch(base+'/pair')).status,401);
-  assert.equal((await fetch(base+'/pair',{headers:{Authorization:'Basic wrong'}})).status,401);
-  assert.equal((await fetch(base+'/pair?token=anything')).status,404);
-  const result = await fetch(base+'/pair',options);
-  assert.equal(result.status,200);
-  assert.match(result.headers.get('cache-control'),/no-store/);
-  const html = await result.text();
-  assert.match(html,/data:image\/png;base64,/);
-  assert.match(html,/TESTCODE/);
-  assert.doesNotMatch(html,/private-qr/);
+  assert.equal((await f.read()).code,undefined);
+  await f.read('code');
+  const data = await f.read();
+  assert.match(data.image,/^data:image\/png;base64,/);
+  assert.equal(data.code,'TESTCODE');
+  assert.equal(data.backend,'postgres');
+  for (const path of ['/','/pair','/link.js','/ping']) {
+    const result = await fetch(f.base + path);
+    assert.equal(result.status,200);
+    assert.match(result.headers.get('cache-control'),/no-store/);
+    const body = await result.text();
+    assert.doesNotMatch(body,/TESTCODE|private-qr|data:image\/png/);
+    assert.ok(!body.includes(f.token));
+    if (path === '/') {
+      assert.match(body,/Private QR login/);
+      assert.match(result.headers.get('content-security-policy'),/frame-ancestors 'none'/);
+    }
+  }
   assert.doesNotMatch(f.logs.join(),/TESTCODE|private-qr/);
-  assert.doesNotMatch(await (await fetch(base+'/ping')).text(),/TESTCODE|private-qr/);
-  await f.update({connection:'open'});
-  assert.equal((await fetch(base+'/pair',options)).status,404);
 });
 
-test('QR stays available on code rejection, then clears on disconnect',async t=>{
-  const token = randomBytes(32).toString('hex');
-  const f = fixture(async()=>{ throw {data:400}; },{token});
-  const server = healthServer(f.pairing).listen(0,'127.0.0.1');
-  t.after(()=>server.close());
-  await once(server,'listening');
-  const url = 'http://127.0.0.1:' + server.address().port + '/pair';
-  const read = async()=> (await fetch(url,{headers:{Authorization:'Basic '+Buffer.from('bot:'+token).toString('base64')}})).text();
-  await f.update({qr:'private-qr'});
-  assert.match(await read(),/data:image\/png/);
+test('QR rotates without phone-code requests, survives phone throttling and expires on disconnect',async t=>{
+  let calls = 0, time = 10000, starts = 0;
+  const f = await dashboard(t,async()=>{calls++;throw {data:429};},{now:()=>time});
+  f.pairing.configure(()=>starts++, 'postgres');
+  await f.read('start');
+  await f.update({qr:'first'});
+  const first = await f.read();
+  await f.update({qr:'second'});
+  const next = await f.read();
+  assert.notEqual(first.image,next.image);
+  assert.equal(calls,0);
+  await f.read('code');
+  assert.equal((await f.read()).limited,true);
+  assert.equal((await f.read('code')).image,next.image);
+  assert.equal(calls,1);
   await f.update({connection:'close'});
-  assert.doesNotMatch(await read(),/data:image\/png/);
-  assert.match(f.logs.join(),/400/);
+  assert.equal(f.pairing.reconnect({attempt:1,statusCode:408}),false);
+  f.pairing.stop(true);
+  assert.equal((await f.read()).image,undefined);
+  assert.equal((await f.read('start')).stage,'expired');
+  assert.equal(starts,1);
+  time += 16000;
+  assert.equal((await f.read('start')).stage,'connecting');
+  assert.equal(starts,2);
+});
+
+test('successful pairing hides all codes and reports encrypted storage only after save',async t=>{
+  const f = await dashboard(t,async()=> 'TESTCODE');
+  let starts = 0;
+  f.pairing.configure(()=>starts++,'postgres');
+  await f.update({qr:'private-qr'});
+  await f.read('code');
+  f.auth.state.creds.account = {};
+  await f.update({isNewLogin:true});
+  const state = await f.read();
+  assert.equal(state.image,undefined);
+  assert.equal(state.code,undefined);
+  assert.equal(f.pairing.reconnect({statusCode:515}),0);
+  const {promise,resolve} = Promise.withResolvers();
+  f.auth.saveCreds = () => promise;
+  const pending = f.update({connection:'open'});
+  assert.equal((await f.read()).saved,false);
+  resolve();
+  await pending;
+  assert.equal((await f.read('start')).stage,'connected');
+  assert.equal((await f.read()).saved,true);
+  assert.equal(starts,0);
+  await f.update({connection:'close'});
+  assert.ok(f.pairing.reconnect({attempt:1,statusCode:408,isLoggedIn:true,initiatedBy:'transport'})>0);
+  assert.equal((await f.read()).stage,'linking');
+  assert.equal(f.pairing.reconnect({attempt:1,statusCode:401,isLoggedIn:true,initiatedBy:'server'}),false);
+  assert.equal((await f.read('start')).stage,'stopped');
+  assert.equal(starts,0);
+});
+
+test('a failed save never reports a durable login',async t=>{
+  const f = await dashboard(t,async()=>assert.fail('Unexpected phone request'));
+  f.auth.saveCreds = async () => { throw Error('storage offline'); };
+  await f.update({connection:'open'});
+  assert.equal((await f.read()).saved,false);
+  assert.match(f.logs.join(),/could not be saved/);
 });

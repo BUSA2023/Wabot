@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wabot · Link WhatsApp</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;color:#123832;background:#edf3ef;font:16px/1.5 system-ui,sans-serif;min-height:100vh;display:grid;align-content:center;padding:36px 20px}
+.wrap{margin:auto;width:min(932px,100%)}
+header,.brand,footer,button,.status{display:flex;align-items:center;gap:10px}
+header{justify-content:space-between;margin:0 4px 24px;color:#4d6c62;font-weight:550;font-size:.86rem}
+.brand{font-size:1.42rem;letter-spacing:-1px;font-weight:750;color:#103b33}
+svg{display:inline-block;vertical-align:middle;flex-shrink:0}
+main{display:grid;grid-template-columns:1fr 1fr;border-radius:26px;background:#fff;box-shadow:0 18px 62px #0e42320c;border:1px solid #dbe6df;overflow:hidden}
+section{padding:clamp(26px,4vw,50px);min-width:0}
+.instructions{background:#0c4138;color:#fff;position:relative;overflow:hidden}
+h1,h2,p{margin:0}h1{font-size:clamp(2.2rem,4vw,3.1rem);letter-spacing:-.05em;line-height:1.08;font-weight:630;margin-bottom:32px}
+h1 span{color:#84ebae}ol{list-style:none;counter-reset:step;padding:0;margin:0;position:relative;z-index:1}
+li{counter-increment:step;display:flex;align-items:flex-start;gap:16px;color:#e5f4ef;margin:22px 0}
+li:before{content:counter(step);display:grid;place-items:center;flex:none;width:30px;height:30px;background:#205a4e;color:#9dffc5;border-radius:50%;font-size:.875rem;font-weight:700}
+li b{font-weight:640;color:white}.waves{display:block;margin:40px 0 -16px;width:100%;height:64px;color:#62d19a}
+.panel{display:flex;align-items:center;justify-content:center;min-height:490px}
+.panel>div,.panel>form{width:100%}
+h2{font-size:1.65rem;letter-spacing:-.04em;line-height:1.2;margin-bottom:12px}
+p{color:#536961;font-size:.94rem}label{display:block;font-weight:600;font-size:.89rem;margin:28px 0 7px}
+input,button{font:inherit;border-radius:12px;width:100%;min-height:49px;padding:10px 15px}
+input{border:1px solid #bccfc6;background:#fbfdfc;color:#183e33}
+button{background:#087755;color:white;border:0;cursor:pointer;justify-content:center;font-weight:600;margin-top:14px}
+button:hover{background:#085e46}button:disabled{opacity:.65;cursor:wait}button:focus-visible,input:focus-visible{outline:3px solid #58ca9b;outline-offset:3px}
+.small{font-size:.83rem;margin-top:16px}#error{color:#a33622}#live{text-align:center}#qr{display:block;width:min(100%,320px);height:auto;margin:8px auto}
+#code{font:700 1.65rem monospace;letter-spacing:.12em;display:block;margin-top:12px}#phone{background:#e6f6ee;color:#076848;font-size:.93rem}
+#lock{background:transparent;color:#176c54;min-height:36px;font-size:.87rem;margin:8px 0 0;text-decoration:underline}
+footer{justify-content:center;color:#587168;font-size:.83rem;margin-top:24px}
+@media(max-width:730px){
+body{padding:22px 14px;align-content:start}.wrap{max-width:480px}header{margin-bottom:16px}main{display:flex;flex-direction:column-reverse;border-radius:20px}
+.panel{min-height:0}.waves{display:none}h1{font-size:1.72rem;margin:0 0 18px}li{font-size:.92rem;gap:11px;margin:16px 0}li:last-child{margin-bottom:0}li:before{width:24px;height:24px}footer{align-items:flex-start;margin-top:16px}
+}
+</style>
+<script src="/link.js" defer></script>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <div class="brand"><svg width="38" height="38" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="#0c4138"/><path d="M9 18v4m5-9v14m6-19v24m6-19v14m5-9v4" stroke="#91f3b7" stroke-width="3" stroke-linecap="round"/></svg>Wabot</div>
+ <div><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg> Owner access</div>
+</header>
+<main>
+<section class="instructions">
+ <h1>Link your<br><span>WhatsApp</span></h1>
+ <ol>
+ <li><div>Open <b>WhatsApp</b> on the bot phone.</div></li>
+ <li><div>Go to <b>Linked devices</b> in Settings or the three-dot menu. Tap <b>Link a device</b>.</div></li>
+ <li><div>Scan the QR code on this screen. Use a second device to display the code.</div></li>
+ </ol>
+ <svg class="waves" viewBox="0 0 320 60" fill="none" aria-hidden="true"><defs><path id="wave" d="M0 30 Q40 30 70 22 T145 31 T225 18 T320 30"/></defs><g stroke="currentColor"><use href="#wave" y="-10" opacity=".2"/><use href="#wave" y="-5" opacity=".45"/><use href="#wave"/><use href="#wave" y="5" opacity=".5"/><use href="#wave" y="10" opacity=".25"/></g></svg>
+</section>
+<section class="panel">
+ <form id="entry" autocomplete="off" method="post">
+ <h2>Private QR login</h2>
+ <p>Unlock the QR code or check whether your saved login is connected.</p>
+ <label for="token">Pairing token</label>
+ <input id="token" type="password" required autocomplete="off" spellcheck="false" placeholder="Paste your private token">
+ <p class="small" id="error" role="alert" hidden></p>
+ <button id="unlock" disabled>Continue <span aria-hidden="true">→</span></button>
+ <p class="small">Copy PAIRING_TOKEN from your Render environment. Keep SESSION_DATA private.</p>
+ <noscript>Enable JavaScript to link this device.</noscript>
+ </form>
+ <div id="live" hidden>
+ <div role="status"><h2 id="title"></h2><p id="detail"></p></div>
+ <img id="qr" alt="Scan with WhatsApp on the bot phone" hidden>
+ <output id="code" hidden></output>
+ <p id="hint" class="small" hidden></p>
+ <button id="phone" hidden>Use a phone code instead</button>
+ <button id="again" hidden>Get a new QR code</button>
+ <button id="lock">Lock page</button>
+ </div>
+</section>
+</main>
+<footer><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2 3 6v5q0 7 9 11 9-4 9-11V6zM8 12l3 3 5-6"/></svg>Keep your QR code and phone code private.</footer>
+</div>
+</body>
+</html>

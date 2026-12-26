@@ -15,9 +15,9 @@ Start here if you already use the standalone bot. The previous `.play`, `.listen
 | `DATABASE_URL` | The full PostgreSQL connection string copied from Connect |
 | `SESSION_DATA` | The private key from the offline page. Keep it unchanged |
 
-4. **Update your GitHub project.** For the previous standalone v2.2, replace `bot.mjs`, `package.json` and `package-lock.json` and add `session.mjs` and `pairing.mjs` in the same folder. For v2.0 or v2.1, upload the complete extracted project into the repository root. Keep your actual `.env`, music and authentication files private. The offline key page does not have to be uploaded.
+4. **Update your GitHub project.** For the previous standalone v2.2, replace `bot.mjs`, `package.json` and `package-lock.json` and add `session.mjs`, `pairing.mjs`, `link.html` and `link.js` in the same folder. For v2.0 or v2.1, upload the complete extracted project into the repository root. Keep your actual `.env`, music and authentication files private. The offline key page does not have to be uploaded.
 5. **Deploy one instance.** Use Node 24, **Build Command** `npm run build:render`, **Start Command** `npm start` and health path `/ping`. Deploy the latest commit if auto-deploy is off. If your previous database is accessible, see the migration instructions below before starting.
-6. **Pair once if requested.** If you set `PAIRING_TOKEN`, open the private HTTPS `/pair` page and scan the QR or read the code. Otherwise find the code in private Render logs. On the bot phone go to WhatsApp → Linked devices → Link a device → Link with phone number instead. Enter the code there. Wait for “WhatsApp connected. Login saved in encrypted PostgreSQL storage.” Only use logs you control.
+6. **Pair once if requested.** Set a separate random 64-hex `PAIRING_TOKEN` in Render. Open your HTTPS homepage, enter this token and scan the QR using WhatsApp → Linked devices → Link a device. The phone code option is available on demand. Wait for confirmation that the encrypted login was saved. See [PAIRING.md](PAIRING.md) for details.
 7. **Verify recovery.** Restart the service once. Look for “Saved PostgreSQL session restored. Connecting to WhatsApp.” followed by “WhatsApp connected.” Test `.play` from your owner account. You can change the code or redeploy without generating another key.
 
 ### Existing session and recovery
