@@ -88,16 +88,21 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
     ? (process.platform === 'win32' ? 'python' : 'python3')
     : 'yt-dlp';
 
-  // Try default yt-dlp clients first, then fall back to explicit client sets if player URL fails.
-  // You can also override via env: YT_PLAYER_CLIENTS="tv_downgraded,web"
+  // android_vr works without cookies/PO token on many datacenter IPs; tv/web work with cookies.
+  // Override via env if needed: YT_PLAYER_CLIENTS="android_vr"
   const clientAttempts = process.env.YT_PLAYER_CLIENTS
-    ? [process.env.YT_PLAYER_CLIENTS]
-    : [null, 'tv_downgraded,web', 'android,web_safari'];
+    ? [{ clients: process.env.YT_PLAYER_CLIENTS, useCookies: true }]
+    : [
+        { clients: null, useCookies: true },
+        { clients: 'android_vr', useCookies: false },
+        { clients: 'tv,web', useCookies: true },
+        { clients: 'mweb,web_safari', useCookies: true }
+      ];
 
   let lastErr;
 
   try {
-    for (const clients of clientAttempts) {
+    for (const attempt of clientAttempts) {
       const ytdlpArgs = [
         '--ignore-config',
         '--no-plugin-dirs',
@@ -109,14 +114,14 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
         '--socket-timeout', '20',
         '--retries', '2',
         '--max-filesize', '25M',
-        '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio[ext=m4a]/bestaudio',
+        '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio/best[ext=mp4][filesize<25M]/bestaudio*',
         '-o', outTemplate
       ];
 
-      if (clients) {
-        ytdlpArgs.push('--extractor-args', `youtube:player_client=${clients}`);
+      if (attempt.clients) {
+        ytdlpArgs.push('--extractor-args', `youtube:player_client=${attempt.clients}`);
       }
-      if (writableCookies) {
+      if (attempt.useCookies && writableCookies) {
         ytdlpArgs.push('--cookies', writableCookies);
       }
 
@@ -141,9 +146,9 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
       } catch (err) {
         lastErr = err;
         const msg = String(err.stderr || err.message || '');
-        const retryable = /No player URL available|Requested format is not available|HTTP Error 403/i.test(msg);
+        const retryable = /No player URL available|Requested format is not available|HTTP Error 403|Sign in to confirm/i.test(msg);
         if (!retryable) throw err;
-        console.warn(`yt-dlp attempt (${clients || 'default'}) failed, trying fallback...`, msg.trim());
+        console.warn(`yt-dlp attempt (${attempt.clients || 'default'}) failed:`, msg.trim());
       }
     }
 
