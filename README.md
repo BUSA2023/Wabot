@@ -29,15 +29,15 @@ Start here if you already use the standalone bot. The previous `.play`, `.listen
 - **If WhatsApp revokes the login**, or you remove the linked device, pair again. Use a new `SESSION_NAME` such as `main2` with `SESSION_IMPORT_LOCAL=off`. Keep the current key. If the key itself was lost, first revoke the old linked device on the bot phone, then use a new key and new session name. Old slots stay in your private database until you remove them.
 - **Storage scope.** The database protects your login only. It does not store MP3s, provide continuous hosting, or prevent WhatsApp from signing a device out. Render Free can sleep and lose local uploads. Keep copies of your songs. If you have a persistent disk, you can instead leave both new variables blank and keep the original SQLite behavior with `DATA_DIR` on that disk.
 
-## Play by title or YouTube link
+## Send an MP3 document
 
-Send **`.PLAY OM SPECIAL DUTY`** from the owner account in the group or private chat that should receive the reply. The bot checks your saved MP3s first, then the CC0 catalogs. When there is no matching file, it looks up listening links. It can also match a pasted YouTube link to a file you supplied.
+Send **`.play Connecting Rainbows`** from the owner account in the chat that should receive the file. The standalone bot sends a named MP3 document. `.mp3` is an alias. The bot checks your saved MP3s first and then verified CC0 tracks. Use `.search freepd` followed by `.play #1` in the same chat within five minutes. If the file is unavailable, the bot tells you. Use `.listen` for listening links. A pasted YouTube link can match an MP3 you supplied by its video ID.
 
 ## Getting an audio reply
 
 - **One song** — in a private chat with the bot, attach your shareable MP3 as a **Document** with the caption `.save OM Special Duty`. Once saved, `.play OM SPECIAL DUTY` sends the audio in the chat where you type it.
 - **Several songs** — send `.import on` in the owner’s private chat. Within ten minutes, send named MP3 files as **Documents** with empty captions. The filenames become song titles. Wait for each save confirmation and send `.import off`. Type `.songs` privately to check them. Each file must be at most 16 MiB.
-- **Associate a YouTube link** — save your own MP3 with the caption `.save OM Special Duty [8MDmdvlh3VU]`. The command `.play https://youtu.be/8MDmdvlh3VU` will send that saved MP3. With no matching file, it returns the clean YouTube link. The ID in brackets is case sensitive.
+- **Associate a YouTube link** — save your own MP3 with the caption `.save OM Special Duty [8MDmdvlh3VU]`. The command `.play https://youtu.be/8MDmdvlh3VU` will send that saved MP3. With no matching file, it reports that the MP3 is unavailable. The ID in brackets is case sensitive.
 - **Only listening links** — use `.listen OM SPECIAL DUTY` to skip the MP3 search, or `.listen` followed by a YouTube URL to clean the link.
 
 The Node package `ytdl-core` reads YouTube IDs locally. For title searches, `yt-dlp` reads public search results in metadata-only mode. It compares titles and channels and returns a watch link when a match is available. If lookup fails, you get a YouTube Music search link. The bot also checks Apple Music India for a matching title and artist. Results vary with provider availability. It does not download or convert YouTube or Apple Music audio. There is no guarantee of an MP3 or exact match for every song.
@@ -153,7 +153,7 @@ npm start
 If the catalog lacks a title, you can add your own MP3 that you have permission to share.
 
 1. In a private chat with the bot, attach your MP3 as a **Document**. Add the caption `.save Morning Sky` and send. Wait for “Saved”. If the app doesn't offer a caption, send the MP3 first and reply to that same file with `.save Morning Sky` within ten minutes. The bot needs to see both messages while running.
-2. Go to the private chat or group that should receive it. Send `.play Morning Sky`. Tap the play button on the returned audio. WhatsApp controls playback on each phone.
+2. Go to the private chat or group that should receive it. Send `.play Morning Sky`. Open the returned MP3 document to play it. WhatsApp controls playback on each phone.
 3. You can also put `Morning Sky.mp3` directly into the server's private `songs` folder. The bot scans this folder and the uploads folder for each request.
 
 Only the owner can run these commands. The bot sends the MP3 without re-encoding it. It does not change your existing `!play` queue or start a voice chat.

@@ -162,3 +162,43 @@ test('no results, rate limits, disabled online lookup and network errors get cle
   assert.equal(disabled.requests.length,0);
   assert.match(disabled.sent[1].content.text,/disabled/);
 });
+
+test('file mode sends a named MP3 document to the originating chat, including numbered results',async t=>{
+  const f=await fixture(t,[recording('Blue Sky')],undefined,{playAsFile:true});
+  const msg=await f.send('.PLAY Blue Sky',group);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].jid,group);
+  assert.equal(f.sent[0].quoted,msg);
+  assert.deepEqual(f.sent[0].content,{document:silence,mimetype:'audio/mpeg',fileName:'Blue Sky.mp3'});
+  await f.send('.search Blue Sky',group);
+  await f.send('.mp3 #1',dm);
+  assert.equal(f.sent.at(-1).content.document,undefined);
+  await f.send('.mp3 #1',group);
+  assert.equal(f.sent.at(-1).jid,group);
+  assert.deepEqual(f.sent.at(-1).content.document,silence);
+});
+
+test('file mode prioritizes owner files, keeps them in the original chat and rejects other senders',async t=>{
+  const f=await fixture(t,[],undefined,{playAsFile:true});
+  const file='P.M Rain.mp3';
+  await writeFile(join(f.dir,file),silence);
+  await f.send('.play PM Rain',dm);
+  await f.send('.mp3 PM Rain',group,'15550333333@s.whatsapp.net');
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].jid,dm);
+  assert.deepEqual(f.sent[0].content,{document:{url:join(f.dir,file)},mimetype:'audio/mpeg',fileName:file});
+  assert.equal(f.requests.length,0);
+});
+
+test('missing files in document mode never fall back to streaming downloads or links',async t=>{
+  const f=await fixture(t,[recording('Blue Sky',1,{})],undefined,{playAsFile:true});
+  await f.send('.play Blue Sky');
+  await f.send('.mp3 https://www.youtube.com/watch?v=AbCdefGh123');
+  assert.deepEqual(f.requests.map(r=>r.url.hostname),['commons.wikimedia.org']);
+  assert.equal(f.sent.length,2);
+  for (const {content} of f.sent) {
+    assert.match(content.text,/No saved/);
+    assert.doesNotMatch(content.text,/https?:/);
+    assert.equal(content.document,undefined);
+  }
+});

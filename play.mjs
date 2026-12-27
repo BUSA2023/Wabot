@@ -282,6 +282,16 @@ function queryMatches(tracks, input) {
     words.every(w => w.length <= 2 ? t.id.split(' ').includes(w) : t.id.includes(w)));
 }
 
+// WhatsApp documents keep the filename when the recipient saves the MP3.
+// Only pass a checked library file or bytes from the verified CC0 catalog.
+function mp3File(source, title) {
+  const stem = title.normalize('NFC').replace(/\.mp3$/i, '')
+    .replace(/[\p{Cc}\p{Cf}<>:"/\\|?*]+/gu, ' ')
+    .replace(/\s+/gu, ' ').replace(/^[ .]+/, '');
+  const name = Array.from(stem).slice(0, 60).join('').replace(/[ .]+$/, '') || 'Track';
+  return {document:source, mimetype:'audio/mpeg', fileName:name + '.mp3'};
+}
+
 function showTracks(tracks) {
   const list = tracks.slice(0, 10).map(t => '• ' + t.title).join('\n');
   return tracks.length > 10 ? list + '\n… and ' + (tracks.length - 10) + ' more. Type more of the name.' : list;
@@ -371,6 +381,7 @@ export function createSongHandler({
   songsDir = process.env.SONGS_DIR || './songs',
   uploadDir = join(process.env.DATA_DIR || './data', 'uploads'),
   download = downloadMediaMessage,
+  playAsFile = false,
   online = !/^(off|0|false|no)$/i.test(process.env.ONLINE_SEARCH || ''),
   fetchImpl = globalThis.fetch,
   listenLinks = !/^(off|0|false|no)$/i.test(process.env.LISTEN_LINKS || ''),
@@ -431,7 +442,7 @@ export function createSongHandler({
   async function onlineRequest(sock, msg, command, input, reply) {
     if (!commons) return reply('Online search is disabled. Use .songs in our private chat.');
     const jid = msg.key.remoteJid;
-    const choice = command === 'play' && /^#(\d+)$/.exec(input);
+    const choice = command !== 'search' && /^#(\d+)$/.exec(input);
     let content;
     let requestedTitle = input;
     try {
@@ -444,6 +455,9 @@ export function createSongHandler({
         if (command === 'search') searches.delete(jid);
         const tracks = await commons.search(input);
         if (!tracks.length && normalize(input) === 'cached') return reply('There are no recently downloaded tracks in memory. Try .search freepd or use .songs privately.');
+        if (!tracks.length && command === 'mp3') {
+          return reply('No saved or CC0 MP3 found. Send .search freepd to browse available files.');
+        }
         if (!tracks.length) return offerLinks(input, reply, listen ?
           'For an MP3 reply, send a copy you can share in our private chat with .save followed by the title.' :
           'No matching CC0 MP3 found. Try a shorter title or send your own MP3 privately with .save followed by its name.');
@@ -467,11 +481,12 @@ export function createSongHandler({
       content = await commons.temporaryMp3(track, inspectMp3);
     } catch (err) {
       const reason = catalogMessage(err);
-      if (/^(cached|freepd)( \d+)?$/.test(normalize(input))) return reply(reason);
+      if (command === 'mp3' || /^(cached|freepd)( \d+)?$/.test(normalize(input))) return reply(reason);
       return offerLinks(requestedTitle, reply, reason);
     }
     // Delivery is outside the lookup error handler. Never retry an uncertain WhatsApp send.
-    await sock.sendMessage(jid, content, { quoted: msg });
+    const payload = command === 'mp3' ? mp3File(content.audio, requestedTitle) : content;
+    await sock.sendMessage(jid, payload, { quoted: msg });
     return true;
   }
 
@@ -499,7 +514,7 @@ export function createSongHandler({
     if (!group && !/^\d+(?::\d+)?@(?:s\.whatsapp\.net|lid)$/.test(jid)) return false;
     const body = unwrap(msg.message);
     const text = body.conversation || body.extendedTextMessage?.text || body.documentMessage?.caption || '';
-    const match = /^\.(play|songs|save|search|listen|import)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+    const match = /^\.(play|mp3|songs|save|search|listen|import)(?:\s+([\s\S]*))?$/i.exec(text.trim());
     const upload = !group && isMp3Upload(body);
     if (!match && !upload) return false;
     if (!await isOwner(sock, key, group, owner)) return false;
@@ -517,7 +532,8 @@ export function createSongHandler({
     const importing = !match && upload && importSession?.jid === jid &&
       importSession.until > Date.now() && !text.trim() && typeof filename === 'string' && /\.mp3$/i.test(filename);
     if (!match && !importing) return false;
-    const command = importing ? 'save' : match[1].toLowerCase();
+    const verb = importing ? 'save' : match[1].toLowerCase();
+    const command = verb === 'play' && playAsFile ? 'mp3' : verb;
     const input = importing ? filename.trim() : (match[2] ?? '').trim();
     const reply = async text => {
       await sock.sendMessage(jid, { text, linkPreview: null }, { quoted: msg });
@@ -533,27 +549,32 @@ export function createSongHandler({
       importSession = { jid, until: Date.now() + 600000 };
       return reply('For 10 minutes, I will save MP3 documents you send here without captions. Use filenames as song titles. Only add music you can share. Send .import off to finish.');
     }
+    if (command === 'mp3' && !normalize(input)) return reply('Try .mp3 Connecting Rainbows or .search freepd followed by .mp3 #1.');
     if (command === 'play' && !normalize(input)) return reply(HELP);
 
     // Handle YouTube URLs for .play and .listen
-    if ((command === 'play' || command === 'listen') && /^https?:/i.test(input)) {
+    if (['play','mp3','listen'].includes(command) && /^https?:/i.test(input)) {
       const id = input.length <= 2048 && videoId(input);
       if (!id) return reply('Use a song title or a valid HTTPS YouTube video link.');
       // An owner can associate a private MP3 by putting [VIDEO_ID] in its filename.
-      if (command === 'play') {
+      if (command === 'play' || command === 'mp3') {
         try {
           const tagged = (await catalog()).filter(t => t.title.endsWith('[' + id + ']') || t.title === id);
           if (tagged.length > 1) return reply('Multiple saved tracks use this video ID. Send the full song name.');
           if (tagged.length === 1) {
             const check = await inspectMp3(tagged[0].path);
             if (check.error) return reply(check.error);
-            await sock.sendMessage(jid, { audio: { url: tagged[0].path }, mimetype: 'audio/mpeg', ptt: false, seconds: check.seconds }, { quoted: msg });
+            const audio = { url: tagged[0].path };
+            const payload = command === 'mp3' ? mp3File(audio, tagged[0].title) :
+              { audio, mimetype: 'audio/mpeg', ptt: false, seconds: check.seconds };
+            await sock.sendMessage(jid, payload, { quoted: msg });
             return true;
           }
         } catch {
           return reply('Could not send the matching MP3. Check the connection and file.');
         }
 
+        if (command === 'mp3') return reply('No saved MP3 matches that video. Try a CC0 title or .search freepd.');
         // If not saved locally, download and send audio via yt-dlp
         if (ytdlpDownload) {
           return sendYtDlpAudio(sock, msg, jid, watchPage(id), id, true, reply);
@@ -572,7 +593,7 @@ export function createSongHandler({
     }
     if (command === 'search' && !normalize(input)) return reply('Try .search piano and choose a result with .play #1.');
     try {
-      if (command === 'search' || (command === 'play' && /^#\d+$/.test(input))) {
+      if (command === 'search' || (['play','mp3'].includes(command) && /^#\d+$/.test(input))) {
         return await onlineRequest(sock, msg, command, input, reply);
       }
       const tracks = await catalog();
@@ -591,6 +612,10 @@ export function createSongHandler({
       }
 
       const found = input ? queryMatches(tracks, input) : tracks;
+      if (command === 'mp3' && !found.length) {
+        if (!online) return reply('No matching saved MP3. Online search is disabled.');
+        return await onlineRequest(sock, msg, command, input, reply);
+      }
 
       // When .play <song name> has no local match, download & send audio via yt-dlp
       if (command === 'play' && !found.length) {
@@ -609,12 +634,14 @@ export function createSongHandler({
       const check = await inspectMp3(track.path);
       if (check.error) return reply(check.error);
       // Always address the originating chat. Group participant is only for authorization.
-      await sock.sendMessage(jid, {
-        audio: { url: track.path },
+      const audio = { url: track.path };
+      const payload = command === 'mp3' ? mp3File(audio, track.title) : {
+        audio,
         mimetype: 'audio/mpeg',
         seconds: check.seconds,
         ptt: false
-      }, { quoted: msg });
+      };
+      await sock.sendMessage(jid, payload, { quoted: msg });
       return true;
     } catch (err) {
       console.error('Song command failed', command, err.code ?? err.name);
