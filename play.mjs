@@ -1,7 +1,7 @@
 // Add this handler to an existing Baileys bot, or use bot.mjs to run it alone.
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, lstat, writeFile, link, unlink, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, lstat, writeFile, link, unlink, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
@@ -79,21 +79,24 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
     '--ignore-config',
     '--no-plugin-dirs',
     '--no-cache-dir',
-    '--no-remote-components',
     '--no-playlist',
     '--no-warnings',
-    '--quiet',
-    '--socket-timeout', '15',
+    '--no-progress',
+    '--js-runtimes', 'node',
+    '--remote-components', 'ejs:github',
+    '--socket-timeout', '20',
     '--retries', '2',
     '--max-filesize', '25M',
-    '-f', 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio',
+    '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio[ext=m4a]/bestaudio',
     '-o', outTemplate
   ];
 
-  // Optional cookies file support if YouTube blocks cloud server IPs
+  // Copy cookies into the writable temp folder because Render's /etc/secrets/cookies.txt is read-only
   const cookiesPath = process.env.YT_COOKIES_FILE || fileURLToPath(new URL('./cookies.txt', import.meta.url));
   if (cookiesPath && existsSync(cookiesPath)) {
-    ytdlpArgs.push('--cookies', cookiesPath);
+    const writableCookies = join(tempDir, 'cookies.txt');
+    await copyFile(cookiesPath, writableCookies);
+    ytdlpArgs.push('--cookies', writableCookies);
   }
 
   // Always place '--' before user-supplied query/URL to prevent flag injection
@@ -110,7 +113,7 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
   try {
     await runExecFile(command, args, {
       env: safeExecEnv(),
-      timeout: 60000,
+      timeout: 90000,
       maxBuffer: 1024 * 1024,
       shell: false,
       windowsHide: true,
@@ -407,8 +410,16 @@ export function createSongHandler({
       await sock.sendMessage(jid, payload, { quoted: msg });
       return true;
     } catch (err) {
-      console.error('yt-dlp download failed:', err.stderr || err.message || err);
-      const fallbackMsg = 'Could not download audio with yt-dlp. The track may be over 25 MB or blocked by YouTube.';
+      const rawErr = String(err.stderr || err.message || err);
+      console.error('yt-dlp download failed:', rawErr);
+      const errLine = rawErr
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .find(l => l.startsWith('ERROR:')) || rawErr.split(/\r?\n/)[0] || '';
+      const shortReason = errLine.slice(0, 180);
+      const fallbackMsg = shortReason
+        ? `Could not download audio with yt-dlp.\nReason: ${shortReason}`
+        : 'Could not download audio with yt-dlp. The track may be over 25 MB or blocked by YouTube.';
       return offerLinks(isUrl ? '' : displayName, reply, fallbackMsg);
     } finally {
       if (dl?.tempDir) {
