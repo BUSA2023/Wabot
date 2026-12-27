@@ -1,20 +1,161 @@
 // Add this handler to an existing Baileys bot, or use bot.mjs to run it alone.
-import { mkdir, readdir, lstat, writeFile, link, unlink } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, lstat, writeFile, link, unlink, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { createVideoSearch, videoId, watchPage } from './youtube.mjs';
-import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { downloadMediaMessage, getAudioDuration, getAudioMimetype } from 'baileys';
 
+import { createVideoSearch, videoId, watchPage } from './youtube.mjs';
 import { catalogMessage, createCommons, MAX_BYTES, normalize } from './commons.mjs';
+
+const runExecFile = promisify(execFile);
+const YT_DLP_CLI = fileURLToPath(new URL('./.yt-meta/yt_dlp/__main__.py', import.meta.url));
+const YT_DLP_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB limit to protect Render free-tier RAM
+
 const SAVE_HELP = 'In our private chat, attach an MP3 as a Document with the caption .save My Song. Or reply to your recent MP3 with .save My Song.';
 const SIZE_HELP = 'Choose an MP3 of up to 16 MiB.';
-const HELP = 'Type .play followed by a title, for example .play Emotional Piano. Use .songs in our private chat to see saved names.';
+const HELP = 'Type .play followed by a song name or YouTube link, for example .play Emotional Piano. Use .songs in our private chat to see saved names.';
 
 export function phone(value, label = 'OWNER_NUMBER') {
   const n = String(value ?? '').trim().replace(/^\+/, '');
   if (!/^[1-9]\d{6,14}$/.test(n)) throw new Error(`Set ${label} to your country code and phone number, digits only.`);
   return n;
 }
+
+// ============================================================================
+// YT-DLP AUDIO DOWNLOADER
+// ============================================================================
+
+/**
+ * Maps downloaded audio file extensions to WhatsApp-compatible MIME types.
+ */
+function audioMimeFromExt(ext) {
+  switch (ext.toLowerCase()) {
+    case '.m4a':
+    case '.mp4':
+      return 'audio/mp4';
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.ogg':
+    case '.opus':
+      return 'audio/ogg; codecs=opus';
+    case '.webm':
+      return 'audio/webm';
+    default:
+      return 'audio/mp4';
+  }
+}
+
+/**
+ * Builds a clean environment object for spawning python3 / yt-dlp safely.
+ */
+function safeExecEnv() {
+  const env = {};
+  const allowed = [
+    'PATH', 'HOME', 'LANG', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTP_PROXY', 'HTTPS_PROXY',
+    'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'
+  ];
+  for (const name of allowed) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  return env;
+}
+
+/**
+ * Downloads audio for a song query or YouTube URL using yt-dlp into a fresh temp folder.
+ * Uses the local .yt-meta/yt_dlp installed by `npm run setup:youtube`, falling back to system `yt-dlp`.
+ */
+async function downloadAudioWithYtDlp(target, isUrl = false) {
+  const tempDir = await mkdtemp(join(tmpdir(), 'wabot-yt-'));
+  const outTemplate = join(tempDir, 'audio.%(ext)s');
+  const searchTarget = isUrl ? target : `ytsearch1:${target}`;
+
+  const ytdlpArgs = [
+    '--ignore-config',
+    '--no-plugin-dirs',
+    '--no-cache-dir',
+    '--no-remote-components',
+    '--no-playlist',
+    '--no-warnings',
+    '--quiet',
+    '--socket-timeout', '15',
+    '--retries', '2',
+    '--max-filesize', '25M',
+    '-f', 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio',
+    '-o', outTemplate
+  ];
+
+  // Optional cookies file support if YouTube blocks cloud server IPs
+  const cookiesPath = process.env.YT_COOKIES_FILE || fileURLToPath(new URL('./cookies.txt', import.meta.url));
+  if (cookiesPath && existsSync(cookiesPath)) {
+    ytdlpArgs.push('--cookies', cookiesPath);
+  }
+
+  // Always place '--' before user-supplied query/URL to prevent flag injection
+  ytdlpArgs.push('--', searchTarget);
+
+  const useBundled = existsSync(YT_DLP_CLI);
+  const command = useBundled
+    ? (process.platform === 'win32' ? 'python' : 'python3')
+    : 'yt-dlp';
+  const args = useBundled
+    ? ['-I', YT_DLP_CLI, '--compat-options', 'no-certifi', ...ytdlpArgs]
+    : ytdlpArgs;
+
+  try {
+    await runExecFile(command, args, {
+      env: safeExecEnv(),
+      timeout: 60000,
+      maxBuffer: 1024 * 1024,
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8'
+    });
+
+    // Locate the downloaded audio file inside the temp directory
+    const files = await readdir(tempDir);
+    const audioFile = files.find(f => f.startsWith('audio.') && !f.endsWith('.part') && !f.endsWith('.ytdl'));
+    if (!audioFile) {
+      throw new Error('No audio file was downloaded (it may exceed 25 MB or be unavailable).');
+    }
+
+    const filePath = join(tempDir, audioFile);
+    const stat = await lstat(filePath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > YT_DLP_MAX_BYTES) {
+      throw new Error('Downloaded audio file is empty or exceeds the 25 MB limit.');
+    }
+
+    const ext = extname(audioFile) || '.m4a';
+    let seconds;
+    try {
+      const dur = await getAudioDuration(filePath);
+      if (dur && Number.isFinite(dur)) seconds = Math.max(1, Math.round(dur));
+    } catch {
+      // Duration metadata is optional; WhatsApp still plays the audio fine without it
+    }
+
+    return {
+      tempDir,
+      filePath,
+      ext,
+      mimetype: audioMimeFromExt(ext),
+      seconds
+    };
+  } catch (err) {
+    // Clean up temp folder immediately on failure
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+// ============================================================================
+// LISTENING LINKS & LOCAL CATALOG HELPERS
+// ============================================================================
 
 // Resolve text and links only. Never request artwork, previews or audio from the store.
 function compact(title) {
@@ -33,7 +174,7 @@ function storeMatch(rows, query) {
     if (row?.kind !== 'song' || !Number.isSafeInteger(row.trackId)) continue;
     const title = cleanLabel(row.trackName);
     const artist = cleanLabel(row.artistName);
-    if (!title || !artist || /:\/\/|www\.|@/i.test(title+artist)) continue;
+    if (!title || !artist || /:\/\/|www\.|@/i.test(title + artist)) continue;
     // Be conservative about similar songs, e.g. karaoke and alternate mixes.
     const original = compact(title);
     const base = compact(title.replace(/\s*[\[(]from\s+.+[\])]\s*$/i, ''));
@@ -70,19 +211,19 @@ function createListeningLinks(request, findVideo) {
     if (now < pausedUntil || calls.length >= 15) return null;
     calls.push(now);
     const url = new URL('https://itunes.apple.com/search');
-    url.search = new URLSearchParams({term:q,country:'IN',media:'music',entity:'song',limit:'10'});
+    url.search = new URLSearchParams({ term: q, country: 'IN', media: 'music', entity: 'song', limit: '10' });
     const res = await request(url.href, {
-      redirect:'error', signal:AbortSignal.timeout(8000), headers:{Accept:'application/json'}
+      redirect: 'error', signal: AbortSignal.timeout(8000), headers: { Accept: 'application/json' }
     });
     if (res.status === 429 || res.status === 503) {
       const raw = res.headers.get('retry-after') || '';
-      const until = /^\d+$/.test(raw) ? Date.now()+Number(raw)*1000 : Date.parse(raw);
-      pausedUntil = Math.max(Date.now()+60000, Number.isFinite(until) ? until : 0);
+      const until = /^\d+$/.test(raw) ? Date.now() + Number(raw) * 1000 : Date.parse(raw);
+      pausedUntil = Math.max(Date.now() + 60000, Number.isFinite(until) ? until : 0);
     }
     const max = 256 * 1024;
     if (res.status !== 200 || !res.body || Number(res.headers.get('content-length')) > max ||
         !/^(?:application\/json|text\/javascript|application\/javascript)(?:;|$)/i.test(res.headers.get('content-type') || '')) {
-      await res.body?.cancel().catch(()=>{});
+      await res.body?.cancel().catch(() => {});
       return null;
     }
     const chunks = [];
@@ -92,10 +233,10 @@ function createListeningLinks(request, findVideo) {
       if (size > max) return null;
       chunks.push(chunk);
     }
-    const data = JSON.parse(Buffer.concat(chunks,size).toString('utf8'));
+    const data = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
     if (!Array.isArray(data.results)) return null;
-    const match = storeMatch(data.results,q);
-    known.set(q,{match,until:now+(match ? 3600000 : 300000)});
+    const match = storeMatch(data.results, q);
+    known.set(q, { match, until: now + (match ? 3600000 : 300000) });
     if (known.size > 128) known.delete(known.keys().next().value);
     return match;
   }
@@ -104,14 +245,14 @@ function createListeningLinks(request, findVideo) {
     const q = normalize(title);
     if (!q) return '';
     if (!pending.has(q)) {
-      pending.set(q,resolveTitle(q).catch(()=>null).finally(()=>pending.delete(q)));
+      pending.set(q, resolveTitle(q).catch(() => null).finally(() => pending.delete(q)));
     }
     const track = await pending.get(q);
-    const search = 'https://music.youtube.com/search?' + new URLSearchParams({q});
-    const youtube = await findVideo(q,track?.artist);
+    const search = 'https://music.youtube.com/search?' + new URLSearchParams({ q });
+    const youtube = await findVideo(q, track?.artist);
     const lines = [];
     if (track) lines.push(track.title + ' — ' + track.artist, '');
-    if (youtube) lines.push('Open on YouTube',youtube);
+    if (youtube) lines.push('Open on YouTube', youtube);
     else lines.push('Search YouTube Music', search);
     if (track) lines.push('', 'Open in Apple Music', track.link);
     return lines.join('\n');
@@ -218,6 +359,10 @@ async function storeUpload(message, title, dir, download) {
   }
 }
 
+// ============================================================================
+// MAIN SONG HANDLER
+// ============================================================================
+
 export function createSongHandler({
   ownerNumber = process.env.OWNER_NUMBER,
   songsDir = process.env.SONGS_DIR || './songs',
@@ -226,7 +371,8 @@ export function createSongHandler({
   online = !/^(off|0|false|no)$/i.test(process.env.ONLINE_SEARCH || ''),
   fetchImpl = globalThis.fetch,
   listenLinks = !/^(off|0|false|no)$/i.test(process.env.LISTEN_LINKS || ''),
-  youtubeSearch = !/^(off|0|false|no)$/i.test(process.env.YOUTUBE_SEARCH || '')
+  youtubeSearch = !/^(off|0|false|no)$/i.test(process.env.YOUTUBE_SEARCH || ''),
+  ytdlpDownload = !/^(off|0|false|no)$/i.test(process.env.YTDLP_DOWNLOAD || '')
 } = {}) {
   const owner = phone(ownerNumber);
   const folders = [...new Set([resolve(songsDir), resolve(uploadDir)])];
@@ -234,12 +380,41 @@ export function createSongHandler({
   const recent = new Map();
   const commons = online ? createCommons(fetchImpl) : null;
   const searches = new Map();
-  const listen = online && listenLinks ? createListeningLinks(fetchImpl,createVideoSearch(youtubeSearch)) : null;
+  const listen = online && listenLinks ? createListeningLinks(fetchImpl, createVideoSearch(youtubeSearch)) : null;
   let importSession;
+
   async function offerLinks(title, reply, reason) {
     if (!listen || !normalize(title)) return reply(reason);
     const links = await listen(title);
     return reply(links + (reason ? '\n\n' + reason : ''));
+  }
+
+  /**
+   * Downloads audio via yt-dlp and sends it to the WhatsApp chat, cleaning up temp files afterward.
+   */
+  async function sendYtDlpAudio(sock, msg, jid, target, displayName, isUrl, reply) {
+    let dl;
+    try {
+      dl = await downloadAudioWithYtDlp(target, isUrl);
+      const safeName = cleanLabel(displayName || 'audio').replace(/[<>:"/\\|?*]/g, '').trim() || 'audio';
+      const payload = {
+        audio: { url: dl.filePath },
+        mimetype: dl.mimetype,
+        fileName: `${safeName}${dl.ext}`,
+        ptt: false
+      };
+      if (dl.seconds) payload.seconds = dl.seconds;
+      await sock.sendMessage(jid, payload, { quoted: msg });
+      return true;
+    } catch (err) {
+      console.error('yt-dlp download failed:', err.stderr || err.message || err);
+      const fallbackMsg = 'Could not download audio with yt-dlp. The track may be over 25 MB or blocked by YouTube.';
+      return offerLinks(isUrl ? '' : displayName, reply, fallbackMsg);
+    } finally {
+      if (dl?.tempDir) {
+        await rm(dl.tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
   }
 
   async function onlineRequest(sock, msg, command, input, reply) {
@@ -272,7 +447,7 @@ export function createSongHandler({
             tracks.every(t => t.provider === 'FreePD') ? 'FreePD' : 'Online catalog';
           const browse = /^freepd(?: (\d+))?$/.exec(normalize(input));
           const page = Number(browse?.[1] || 1);
-          const more = browse && page < 10 ? '\nNext page · .search freepd ' + (page+1) : '';
+          const more = browse && page < 10 ? '\nNext page · .search freepd ' + (page + 1) : '';
           return reply(heading + ' · CC0\n' + lines.join('\n') + '\n\nSend .play #1 for the first result. Choices expire in 5 minutes.' + more);
         }
         track = tracks[0];
@@ -337,17 +512,19 @@ export function createSongHandler({
       await sock.sendMessage(jid, { text, linkPreview: null }, { quoted: msg });
       return true;
     };
-    if (group && ['save','songs','import'].includes(command)) return reply('Use .' + command + ' in our private chat.');
+    if (group && ['save', 'songs', 'import'].includes(command)) return reply('Use .' + command + ' in our private chat.');
     if (command === 'import') {
       if (input.toLowerCase() === 'off') {
         importSession = undefined;
         return reply('MP3 import is off.');
       }
       if (input.toLowerCase() !== 'on') return reply('Send .import on to save MP3 documents for 10 minutes, or .import off to finish.');
-      importSession = {jid, until: Date.now() + 600000};
+      importSession = { jid, until: Date.now() + 600000 };
       return reply('For 10 minutes, I will save MP3 documents you send here without captions. Use filenames as song titles. Only add music you can share. Send .import off to finish.');
     }
     if (command === 'play' && !normalize(input)) return reply(HELP);
+
+    // Handle YouTube URLs for .play and .listen
     if ((command === 'play' || command === 'listen') && /^https?:/i.test(input)) {
       const id = input.length <= 2048 && videoId(input);
       if (!id) return reply('Use a song title or a valid HTTPS YouTube video link.');
@@ -359,20 +536,28 @@ export function createSongHandler({
           if (tagged.length === 1) {
             const check = await inspectMp3(tagged[0].path);
             if (check.error) return reply(check.error);
-            await sock.sendMessage(jid,{audio:{url:tagged[0].path},mimetype:'audio/mpeg',ptt:false,seconds:check.seconds},{quoted:msg});
+            await sock.sendMessage(jid, { audio: { url: tagged[0].path }, mimetype: 'audio/mpeg', ptt: false, seconds: check.seconds }, { quoted: msg });
             return true;
           }
-        } catch {return reply('Could not send the matching MP3. Check the connection and file.');}
+        } catch {
+          return reply('Could not send the matching MP3. Check the connection and file.');
+        }
+
+        // If not saved locally, download and send audio via yt-dlp
+        if (ytdlpDownload) {
+          return sendYtDlpAudio(sock, msg, jid, watchPage(id), id, true, reply);
+        }
       }
       if (!listen) return reply('There is no saved file for that video ID. Listening links are switched off.');
       return reply('Open on YouTube\n' + watchPage(id));
     }
+
     if (input.length > 255 || /[\\/]/.test(input)) return reply('Use just the song title, without a link or folder name.');
 
     if (command === 'listen') {
       if (!listen) return reply('Listening links are switched off.');
       if (!normalize(input)) return reply('Try .listen OM Special Duty');
-      return offerLinks(input,reply,'');
+      return offerLinks(input, reply, '');
     }
     if (command === 'search' && !normalize(input)) return reply('Try .search piano and choose a result with .play #1.');
     try {
@@ -393,8 +578,17 @@ export function createSongHandler({
         const result = await storeUpload(source, title, uploadDir, download);
         return reply(importing && result.startsWith('Saved.') ? 'Saved · ' + title : result);
       }
+
       const found = input ? queryMatches(tracks, input) : tracks;
-      if (command === 'play' && !found.length && online) return await onlineRequest(sock, msg, command, input, reply);
+
+      // When .play <song name> has no local match, download & send audio via yt-dlp
+      if (command === 'play' && !found.length) {
+        if (ytdlpDownload) {
+          return await sendYtDlpAudio(sock, msg, jid, input, input, false, reply);
+        }
+        if (online) return await onlineRequest(sock, msg, command, input, reply);
+      }
+
       if (!tracks.length) return reply(group ? 'No MP3s saved yet. Add one in our private chat.' : SAVE_HELP);
       if (!found.length) return reply('No matching MP3. Use .songs in our private chat to check the saved names.');
       if (command === 'songs') return reply('Saved MP3s\n' + showTracks(found) + '\n\nSend .play followed by a title.');
