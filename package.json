@@ -11,7 +11,7 @@
     "start": "node --env-file-if-exists=.env bot.mjs",
     "test": "node --test test/*.test.mjs",
     "check:online": "node check-online.mjs",
-    "setup:youtube": "python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --upgrade --target .yt-meta yt-dlp==2026.12.12",
+    "setup:youtube": "rm -rf .yt-meta && python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --upgrade --target .yt-meta yt-dlp yt-dlp-ejs",
     "build:render": "npm ci && npm run setup:youtube"
   },
   "dependencies": {
