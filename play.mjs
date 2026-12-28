@@ -435,6 +435,19 @@ export function createSongHandler({
   const listen = online && listenLinks ? createListeningLinks(fetchImpl, createVideoSearch(youtubeSearch)) : null;
   let importSession;
 
+  /**
+   * Sends a reaction emoji to the command message (pass '' to remove the reaction).
+   */
+  async function react(sock, msg, emoji) {
+    try {
+      await sock.sendMessage(msg.key.remoteJid, {
+        react: { text: emoji, key: msg.key }
+      });
+    } catch {
+      // Reactions are non-critical; never fail the command if a reaction fails
+    }
+  }
+
   async function offerLinks(title, reply, reason) {
     if (!listen || !normalize(title)) return reply(reason);
     const links = await listen(title);
@@ -447,6 +460,7 @@ export function createSongHandler({
   async function sendYtDlpAudio(sock, msg, jid, target, displayName, isUrl, reply) {
     let dl;
     try {
+      await react(sock, msg, '⬇️');
       dl = await downloadAudioWithYtDlp(target, isUrl);
       const safeName = cleanLabel(displayName || 'audio').replace(/[<>:"/\\|?*]/g, '').trim() || 'audio';
       const payload = {
@@ -456,9 +470,12 @@ export function createSongHandler({
         ptt: false
       };
       if (dl.seconds) payload.seconds = dl.seconds;
+      await react(sock, msg, '⬆️');
       await sock.sendMessage(jid, payload, { quoted: msg });
+      await react(sock, msg, '✅');
       return true;
     } catch (err) {
+      await react(sock, msg, '❌');
       const rawErr = String(err.stderr || err.message || err);
       console.error('yt-dlp download failed:', rawErr);
       const lines = rawErr.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -512,14 +529,18 @@ export function createSongHandler({
         track = tracks[0];
       }
       requestedTitle = track.title;
+      await react(sock, msg, '⬇️');
       content = await commons.temporaryMp3(track, inspectMp3);
     } catch (err) {
+      await react(sock, msg, '❌');
       const reason = catalogMessage(err);
       if (/^(cached|freepd)( \d+)?$/.test(normalize(input))) return reply(reason);
       return offerLinks(requestedTitle, reply, reason);
     }
     // Delivery is outside the lookup error handler. Never retry an uncertain WhatsApp send.
+    await react(sock, msg, '⬆️');
     await sock.sendMessage(jid, content, { quoted: msg });
+    await react(sock, msg, '✅');
     return true;
   }
 
@@ -595,10 +616,13 @@ export function createSongHandler({
           if (tagged.length === 1) {
             const check = await inspectMp3(tagged[0].path);
             if (check.error) return reply(check.error);
+            await react(sock, msg, '⬆️');
             await sock.sendMessage(jid, { audio: { url: tagged[0].path }, mimetype: 'audio/mpeg', ptt: false, seconds: check.seconds }, { quoted: msg });
+            await react(sock, msg, '✅');
             return true;
           }
         } catch {
+          await react(sock, msg, '❌');
           return reply('Could not send the matching MP3. Check the connection and file.');
         }
 
@@ -657,14 +681,17 @@ export function createSongHandler({
       const check = await inspectMp3(track.path);
       if (check.error) return reply(check.error);
       // Always address the originating chat. Group participant is only for authorization.
+      await react(sock, msg, '⬆️');
       await sock.sendMessage(jid, {
         audio: { url: track.path },
         mimetype: 'audio/mpeg',
         seconds: check.seconds,
         ptt: false
       }, { quoted: msg });
+      await react(sock, msg, '✅');
       return true;
     } catch (err) {
+      await react(sock, msg, '❌');
       console.error('Song command failed', command, err.code ?? err.name);
       return reply(command === 'save' ? 'Could not save the MP3. Check storage and resend the document.'
         : 'Could not send the track. Check the file and the bot connection, then try again.');
