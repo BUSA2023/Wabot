@@ -68,7 +68,7 @@ function safeExecEnv() {
 
 /**
  * Downloads audio for a song query or YouTube URL using yt-dlp into a fresh temp folder.
- * Tries default clients first, then falls back to alternate player clients on extraction failure.
+ * Tries default clients first, then falls back to alternate player clients on extraction or empty-file failure.
  */
 async function downloadAudioWithYtDlp(target, isUrl = false) {
   const tempDir = await mkdtemp(join(tmpdir(), 'wabot-yt-'));
@@ -100,9 +100,18 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
       ];
 
   let lastErr;
+  let downloaded;
 
   try {
     for (const attempt of clientAttempts) {
+      // Clear any leftover audio.* files from a failed previous attempt
+      const existing = await readdir(tempDir);
+      for (const f of existing) {
+        if (f.startsWith('audio.')) {
+          await unlink(join(tempDir, f)).catch(() => {});
+        }
+      }
+
       const ytdlpArgs = [
         '--ignore-config',
         '--no-plugin-dirs',
@@ -114,7 +123,7 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
         '--socket-timeout', '20',
         '--retries', '2',
         '--max-filesize', '25M',
-        '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio/best[ext=mp4][filesize<25M]/bestaudio*',
+        '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio[ext=m4a][filesize_approx<25M]/bestaudio[filesize_approx<25M]/worstaudio[ext=m4a]/worstaudio/best[ext=mp4][filesize<25M]',
         '-o', outTemplate
       ];
 
@@ -141,36 +150,42 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
           windowsHide: true,
           encoding: 'utf8'
         });
+
+        // Locate the downloaded audio file inside the temp directory
+        const files = await readdir(tempDir);
+        const audioFile = files.find(f => f.startsWith('audio.') && !f.endsWith('.part') && !f.endsWith('.ytdl'));
+        if (!audioFile) {
+          throw new Error('No audio file was downloaded (it may exceed 25 MB or be unavailable).');
+        }
+
+        const filePath = join(tempDir, audioFile);
+        const stat = await lstat(filePath);
+        if (!stat.isFile() || stat.size === 0) {
+          throw new Error(`Empty audio file downloaded (${audioFile}, 0 bytes).`);
+        }
+        if (stat.size > YT_DLP_MAX_BYTES) {
+          const mb = (stat.size / (1024 * 1024)).toFixed(1);
+          throw new Error(`Downloaded file (${audioFile}) is ${mb} MB, exceeding the 25 MB limit.`);
+        }
+
+        downloaded = { filePath, audioFile };
         lastErr = null;
         break;
       } catch (err) {
         lastErr = err;
         const msg = String(err.stderr || err.message || '');
-        const retryable = /No player URL available|Requested format is not available|HTTP Error 403|Sign in to confirm/i.test(msg);
+        const retryable = /No player URL available|Requested format is not available|HTTP Error 403|Sign in to confirm|Empty audio file downloaded/i.test(msg);
         if (!retryable) throw err;
         console.warn(`yt-dlp attempt (${attempt.clients || 'default'}) failed:`, msg.trim());
       }
     }
 
-    if (lastErr) throw lastErr;
+    if (lastErr || !downloaded) throw lastErr || new Error('Audio download failed.');
 
-    // Locate the downloaded audio file inside the temp directory
-    const files = await readdir(tempDir);
-    const audioFile = files.find(f => f.startsWith('audio.') && !f.endsWith('.part') && !f.endsWith('.ytdl'));
-    if (!audioFile) {
-      throw new Error('No audio file was downloaded (it may exceed 25 MB or be unavailable).');
-    }
-
-    const filePath = join(tempDir, audioFile);
-    const stat = await lstat(filePath);
-    if (!stat.isFile() || stat.size === 0 || stat.size > YT_DLP_MAX_BYTES) {
-      throw new Error('Downloaded audio file is empty or exceeds the 25 MB limit.');
-    }
-
-    const ext = extname(audioFile) || '.m4a';
+    const ext = extname(downloaded.audioFile) || '.m4a';
     let seconds;
     try {
-      const dur = await getAudioDuration(filePath);
+      const dur = await getAudioDuration(downloaded.filePath);
       if (dur && Number.isFinite(dur)) seconds = Math.max(1, Math.round(dur));
     } catch {
       // Duration metadata is optional; WhatsApp still plays the audio fine without it
@@ -178,7 +193,7 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
 
     return {
       tempDir,
-      filePath,
+      filePath: downloaded.filePath,
       ext,
       mimetype: audioMimeFromExt(ext),
       seconds
