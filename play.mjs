@@ -68,7 +68,7 @@ function safeExecEnv() {
 
 /**
  * Downloads audio for a song query or YouTube URL using yt-dlp into a fresh temp folder.
- * Tries default clients first, then falls back to alternate player clients on extraction or empty-file failure.
+ * Tries multiple player clients in order, falling back on extraction or empty-file failures.
  */
 async function downloadAudioWithYtDlp(target, isUrl = false) {
   const tempDir = await mkdtemp(join(tmpdir(), 'wabot-yt-'));
@@ -88,15 +88,15 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
     ? (process.platform === 'win32' ? 'python' : 'python3')
     : 'yt-dlp';
 
-  // android_vr works without cookies/PO token on many datacenter IPs; tv/web work with cookies.
-  // Override via env if needed: YT_PLAYER_CLIENTS="android_vr"
+  // tv works reliably with cookies; android_vr works without cookies/PO token on many datacenter IPs.
+  // Override via env if needed: YT_PLAYER_CLIENTS="tv"
   const clientAttempts = process.env.YT_PLAYER_CLIENTS
     ? [{ clients: process.env.YT_PLAYER_CLIENTS, useCookies: true }]
     : [
-        { clients: null, useCookies: true },
+        { clients: 'tv', useCookies: true },
         { clients: 'android_vr', useCookies: false },
-        { clients: 'tv,web', useCookies: true },
-        { clients: 'mweb,web_safari', useCookies: true }
+        { clients: null, useCookies: true },
+        { clients: 'web_embedded,web', useCookies: true }
       ];
 
   let lastErr;
@@ -123,7 +123,7 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
         '--socket-timeout', '20',
         '--retries', '2',
         '--max-filesize', '25M',
-        '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio[ext=m4a][filesize_approx<25M]/bestaudio[filesize_approx<25M]/worstaudio[ext=m4a]/worstaudio/best[ext=mp4][filesize<25M]',
+        '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best',
         '-o', outTemplate
       ];
 
@@ -461,11 +461,10 @@ export function createSongHandler({
     } catch (err) {
       const rawErr = String(err.stderr || err.message || err);
       console.error('yt-dlp download failed:', rawErr);
-      const errLine = rawErr
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .find(l => l.startsWith('ERROR:')) || rawErr.split(/\r?\n/)[0] || '';
-      const shortReason = errLine.slice(0, 180);
+      const lines = rawErr.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const warnLine = lines.find(l => l.startsWith('WARNING:'));
+      const errLine = lines.find(l => l.startsWith('ERROR:')) || lines[0] || '';
+      const shortReason = [warnLine, errLine].filter(Boolean).join('\n').slice(0, 350);
       const fallbackMsg = shortReason
         ? `Could not download audio with yt-dlp.\nReason: ${shortReason}`
         : 'Could not download audio with yt-dlp. The track may be over 25 MB or blocked by YouTube.';
