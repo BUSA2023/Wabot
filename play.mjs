@@ -15,6 +15,7 @@ import { catalogMessage, createCommons, MAX_BYTES, normalize } from './commons.m
 const runExecFile = promisify(execFile);
 const YT_DLP_CLI = fileURLToPath(new URL('./.yt-meta/yt_dlp/__main__.py', import.meta.url));
 const YT_DLP_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB limit to protect Render free-tier RAM
+const RUNTIME_COOKIES = join(process.env.DATA_DIR || tmpdir(), 'wabot-yt-cookies.txt');
 
 const SAVE_HELP = 'In our private chat, attach an MP3 as a Document with the caption .save My Song. Or reply to your recent MP3 with .save My Song.';
 const SIZE_HELP = 'Choose an MP3 of up to 16 MiB.';
@@ -67,36 +68,49 @@ function safeExecEnv() {
 }
 
 /**
+ * Maintains a persistent writable copy of cookies.txt so yt-dlp can save
+ * rotated YouTube session tokens instead of reusing stale tokens on every run.
+ */
+async function getWritableCookiesPath() {
+  const sourcePath = process.env.YT_COOKIES_FILE || fileURLToPath(new URL('./cookies.txt', import.meta.url));
+  if (!sourcePath || !existsSync(sourcePath)) return null;
+
+  let shouldCopy = !existsSync(RUNTIME_COOKIES);
+  if (!shouldCopy) {
+    const [srcStat, dstStat] = await Promise.all([lstat(sourcePath), lstat(RUNTIME_COOKIES)]);
+    // Re-copy only if a newer cookies.txt was deployed/updated
+    if (srcStat.mtimeMs > dstStat.mtimeMs) shouldCopy = true;
+  }
+
+  if (shouldCopy) {
+    await mkdir(process.env.DATA_DIR || tmpdir(), { recursive: true }).catch(() => {});
+    await copyFile(sourcePath, RUNTIME_COOKIES);
+  }
+  return RUNTIME_COOKIES;
+}
+
+/**
  * Downloads audio for a song query or YouTube URL using yt-dlp into a fresh temp folder.
- * Tries multiple player clients in order, falling back on extraction or empty-file failures.
+ * Uses persistent rotated cookies and stops immediately on HTTP 429 to avoid extending IP blocks.
  */
 async function downloadAudioWithYtDlp(target, isUrl = false) {
   const tempDir = await mkdtemp(join(tmpdir(), 'wabot-yt-'));
   const outTemplate = join(tempDir, 'audio.%(ext)s');
   const searchTarget = isUrl ? target : `ytsearch1:${target}`;
 
-  // Copy cookies into the writable temp folder because Render's /etc/secrets/cookies.txt is read-only
-  const cookiesPath = process.env.YT_COOKIES_FILE || fileURLToPath(new URL('./cookies.txt', import.meta.url));
-  let writableCookies = null;
-  if (cookiesPath && existsSync(cookiesPath)) {
-    writableCookies = join(tempDir, 'cookies.txt');
-    await copyFile(cookiesPath, writableCookies);
-  }
-
+  const writableCookies = await getWritableCookiesPath();
   const useBundled = existsSync(YT_DLP_CLI);
   const command = useBundled
     ? (process.platform === 'win32' ? 'python' : 'python3')
     : 'yt-dlp';
 
-  // tv works reliably with cookies; android_vr works without cookies/PO token on many datacenter IPs.
+  // Keep attempts to 2 max so Render's IP doesn't get hammered into a 429 block.
   // Override via env if needed: YT_PLAYER_CLIENTS="tv"
   const clientAttempts = process.env.YT_PLAYER_CLIENTS
     ? [{ clients: process.env.YT_PLAYER_CLIENTS, useCookies: true }]
     : [
         { clients: 'tv', useCookies: true },
-        { clients: 'android_vr', useCookies: false },
-        { clients: null, useCookies: true },
-        { clients: 'web_embedded,web', useCookies: true }
+        { clients: 'android_vr', useCookies: false }
       ];
 
   let lastErr;
@@ -121,7 +135,8 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
         '--js-runtimes', 'node',
         '--remote-components', 'ejs:github',
         '--socket-timeout', '20',
-        '--retries', '2',
+        '--retries', '1',
+        '--sleep-requests', '1.5',
         '--max-filesize', '25M',
         '-f', 'bestaudio[ext=m4a][filesize<25M]/bestaudio[filesize<25M]/bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best',
         '-o', outTemplate
@@ -174,6 +189,10 @@ async function downloadAudioWithYtDlp(target, isUrl = false) {
       } catch (err) {
         lastErr = err;
         const msg = String(err.stderr || err.message || '');
+        // Do NOT retry on HTTP 429 — retrying immediately extends YouTube's IP cooldown
+        if (/HTTP Error 429|Too Many Requests/i.test(msg)) {
+          throw new Error("YouTube is rate-limiting this server IP (HTTP 429). Wait 15–30 minutes before trying again.");
+        }
         const retryable = /No player URL available|Requested format is not available|HTTP Error 403|Sign in to confirm|Empty audio file downloaded/i.test(msg);
         if (!retryable) throw err;
         console.warn(`yt-dlp attempt (${attempt.clients || 'default'}) failed:`, msg.trim());
@@ -427,6 +446,9 @@ export function createSongHandler({
   ytdlpDownload = !/^(off|0|false|no)$/i.test(process.env.YTDLP_DOWNLOAD || '')
 } = {}) {
   const owner = phone(ownerNumber);
+  const cookiesCheck = process.env.YT_COOKIES_FILE || fileURLToPath(new URL('./cookies.txt', import.meta.url));
+  console.log('yt-dlp cookies:', existsSync(cookiesCheck) ? `loaded (${cookiesCheck})` : `NOT FOUND (${cookiesCheck})`);
+
   const folders = [...new Set([resolve(songsDir), resolve(uploadDir)])];
   const seen = new Set();
   const recent = new Map();
