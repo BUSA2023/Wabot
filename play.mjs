@@ -37,7 +37,7 @@ function sleep(ms) {
 // ============================================================================
 
 /**
- * Converts a YouTube URL to MP3 via RapidAPI (POST /download -> poll GET /status/{id})
+ * Converts a YouTube URL to MP3 via RapidAPI (POST /download?url=...&format=mp3 -> poll GET /status/{id})
  * and downloads the finished MP3 into a fresh temp folder.
  */
 async function downloadAudioWithRapidApi(youtubeUrl, fetchImpl) {
@@ -50,11 +50,14 @@ async function downloadAudioWithRapidApi(youtubeUrl, fetchImpl) {
     'x-rapidapi-host': apiHost
   };
 
-  // 1. Start conversion job
-  const startRes = await fetchImpl(`https://${apiHost}/download`, {
+  // 1. Start conversion job (send url & format as query parameters)
+  const downloadEndpoint = new URL(`https://${apiHost}/download`);
+  downloadEndpoint.searchParams.set('url', youtubeUrl);
+  downloadEndpoint.searchParams.set('format', 'mp3');
+
+  const startRes = await fetchImpl(downloadEndpoint.href, {
     method: 'POST',
-    headers: { ...headers, 'content-type': 'application/json' },
-    body: JSON.stringify({ url: youtubeUrl, format: 'mp3' }),
+    headers,
     signal: AbortSignal.timeout(20000)
   });
 
