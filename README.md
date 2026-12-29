@@ -1,8 +1,8 @@
-# WA RadioBot 2.3 · Keep your WhatsApp login on Render
+# WA RadioBot 2.4 · WhatsApp audio and YouTube search
 
 For the private QR and phone code update, follow [PAIRING.md](PAIRING.md) first.
 
-Start here if you already use the standalone bot. The previous `.play`, `.listen`, `.save` and `.import` commands are unchanged. This update saves WhatsApp credentials and changing device keys in an encrypted PostgreSQL database. The bot reloads them when a new instance starts.
+Use `.yt OM SPECIAL DUTY` for a YouTube link or `.play OM SPECIAL DUTY` for a saved MP3, a matching CC0 track or a listening link. See [YouTube setup](SETUP.md). Keep the same `SESSION_DATA` and `DATABASE_URL` when updating an existing bot. New installs can set up the encrypted WhatsApp login below.
 
 ## Set up once on Render
 
@@ -15,7 +15,7 @@ Start here if you already use the standalone bot. The previous `.play`, `.listen
 | `DATABASE_URL` | The full PostgreSQL connection string copied from Connect |
 | `SESSION_DATA` | The private key from the offline page. Keep it unchanged |
 
-4. **Update your GitHub project.** For the previous standalone v2.2, replace `bot.mjs`, `package.json` and `package-lock.json` and add `session.mjs`, `pairing.mjs`, `link.html` and `link.js` in the same folder. For v2.0 or v2.1, upload the complete extracted project into the repository root. Keep your actual `.env`, music and authentication files private. The offline key page does not have to be uploaded.
+4. **Update your GitHub project.** Use the full project for a fresh installation. For an existing deployment keep your session variables, database and any persistent storage. Never commit your actual `.env`, music, cookie files or authentication data.
 5. **Deploy one instance.** Use Node 24, **Build Command** `npm run build:render`, **Start Command** `npm start` and health path `/ping`. Deploy the latest commit if auto-deploy is off. If your previous database is accessible, see the migration instructions below before starting.
 6. **Pair once if requested.** Set a separate random 64-hex `PAIRING_TOKEN` in Render. Open your HTTPS homepage, enter this token and scan the QR using WhatsApp → Linked devices → Link a device. The phone code option is available on demand. Wait for confirmation that the encrypted login was saved. See [PAIRING.md](PAIRING.md) for details.
 7. **Verify recovery.** Restart the service once. Look for “Saved PostgreSQL session restored. Connecting to WhatsApp.” followed by “WhatsApp connected.” Test `.play` from your owner account. You can change the code or redeploy without generating another key.
@@ -29,18 +29,18 @@ Start here if you already use the standalone bot. The previous `.play`, `.listen
 - **If WhatsApp revokes the login**, or you remove the linked device, pair again. Use a new `SESSION_NAME` such as `main2` with `SESSION_IMPORT_LOCAL=off`. Keep the current key. If the key itself was lost, first revoke the old linked device on the bot phone, then use a new key and new session name. Old slots stay in your private database until you remove them.
 - **Storage scope.** The database protects your login only. It does not store MP3s, provide continuous hosting, or prevent WhatsApp from signing a device out. Render Free can sleep and lose local uploads. Keep copies of your songs. If you have a persistent disk, you can instead leave both new variables blank and keep the original SQLite behavior with `DATA_DIR` on that disk.
 
-## Send an MP3 document
+## Play audio and find YouTube links
 
-Send **`.play Connecting Rainbows`** from the owner account in the chat that should receive the file. The standalone bot sends a named MP3 document. `.mp3` is an alias. The bot checks your saved MP3s first and then verified CC0 tracks. Use `.search freepd` followed by `.play #1` in the same chat within five minutes. If the file is unavailable, the bot tells you. Use `.listen` for listening links. A pasted YouTube link can match an MP3 you supplied by its video ID.
+Send **`.play Connecting Rainbows`** from the owner account in the chat that should receive the audio. The bot checks saved MP3s, then CC0 tracks, and offers listening links if no audio is found. Use `.mp3 Connecting Rainbows` for a named document. Use `.yt OM Special Duty` to skip the file search and get a YouTube link.
 
 ## Getting an audio reply
 
 - **One song** — in a private chat with the bot, attach your shareable MP3 as a **Document** with the caption `.save OM Special Duty`. Once saved, `.play OM SPECIAL DUTY` sends the audio in the chat where you type it.
 - **Several songs** — send `.import on` in the owner’s private chat. Within ten minutes, send named MP3 files as **Documents** with empty captions. The filenames become song titles. Wait for each save confirmation and send `.import off`. Type `.songs` privately to check them. Each file must be at most 16 MiB.
-- **Associate a YouTube link** — save your own MP3 with the caption `.save OM Special Duty [8MDmdvlh3VU]`. The command `.play https://youtu.be/8MDmdvlh3VU` will send that saved MP3. With no matching file, it reports that the MP3 is unavailable. The ID in brackets is case sensitive.
+- **Associate a YouTube link** — save your own MP3 with the caption `.save OM Special Duty [8MDmdvlh3VU]`. The command `.play https://youtu.be/8MDmdvlh3VU` will send that saved MP3. Without a matching file the default reply is a clean watch link. IDs are case sensitive.
 - **Only listening links** — use `.listen OM SPECIAL DUTY` to skip the MP3 search, or `.listen` followed by a YouTube URL to clean the link.
 
-The Node package `ytdl-core` reads YouTube IDs locally. For title searches, `yt-dlp` reads public search results in metadata-only mode. It compares titles and channels and returns a watch link when a match is available. If lookup fails, you get a YouTube Music search link. The bot also checks Apple Music India for a matching title and artist. Results vary with provider availability. It does not download or convert YouTube or Apple Music audio. There is no guarantee of an MP3 or exact match for every song.
+For direct YouTube searches, enable YouTube Data API v3 and set `YOUTUBE_API_KEY` in Render. See [YouTube setup](SETUP.md). The bot looks up titles and channels only. If a key is missing, a match is uncertain or the quota is exhausted, it provides a YouTube Music search link. No YouTube cookies, media downloads or Python helper are needed.
 
 ## While a service is busy
 
@@ -59,13 +59,16 @@ Automatic online MP3 search covers recordings marked CC0. The backup catalog con
 
 **Storage.** The bot keeps up to 32 MiB or 64 checked online tracks in memory for up to 24 hours. Older entries may be evicted sooner. It reuses search results for 30 minutes and empty results for two minutes. A restart or redeploy clears the cache. No tracks from previous versions are recovered. Private songs saved with `.save` or `.import on` use the configured storage directory.
 
-**Privacy.** When needed, the bot sends normalized titles to Wikimedia Commons. On a catalog miss or error, and for `.listen`, it can send the title to Apple Music India and the title and artist to YouTube. Avoid personal information in titles. Set `LISTEN_LINKS=off` to turn off listening links. Set `YOUTUBE_SEARCH=off` to skip direct video searches and keep the YouTube Music search link. Exact matches in the backup list use a fixed Internet Archive file address. The public project URL in the User-Agent identifies the bot to providers. It defaults to the GitHub URL from the Render logs. Set `WIKIMEDIA_CONTACT` to another public HTTPS project URL if appropriate. The bot does not attach account numbers, session details or WhatsApp chat IDs to searches. Use `ONLINE_SEARCH=off` for local MP3s only.
+**Privacy.** When needed, the bot sends normalized titles to Wikimedia Commons. On a catalog miss or error, and for `.listen`, it can send the title to Apple Music India and the title and artist to YouTube. The `.yt` command sends a title directly to YouTube. Avoid personal information in titles. Set `LISTEN_LINKS=off` to turn off listening links. Set `YOUTUBE_SEARCH=off` to skip direct video searches and keep the YouTube Music search link. Exact matches in the backup list use a fixed Internet Archive file address. The public project URL in the User-Agent identifies the bot to providers. It defaults to the GitHub URL from the Render logs. Set `WIKIMEDIA_CONTACT` to another public HTTPS project URL if appropriate. The bot does not attach account numbers, session details or WhatsApp chat IDs to searches. Use `ONLINE_SEARCH=off` for local MP3s only.
 
 ## WhatsApp commands
 
 | Owner command | Chat | Result |
 | --- | --- | --- |
-| `.play Emotional Piano` | Private or group | Sends the best matching audio file automatically |
+| `.play Emotional Piano` | Private or group | Sends matching audio or offers listening links |
+| `.mp3 Emotional Piano` | Private or group | Sends an available MP3 as a named file |
+| `.yt OM SPECIAL DUTY` | Private or group | Searches YouTube and returns a listening link |
+| `.listen OM SPECIAL DUTY` | Private or group | Looks for YouTube and Apple Music links |
 | `.search piano` | Private or group | Lists up to five online results with durations |
 | `.play #2` | Same chat | Sends the second result from your last search within five minutes |
 | `.play മഴ` | Private or group | Searches for a Malayalam title |
@@ -81,7 +84,7 @@ An exact local title wins, followed by a unique partial local match. For a diffe
 
 ### A · Add the handler to your Node.js bot
 
-1. Copy `play.mjs`, `commons.mjs` and `youtube.mjs` beside your bot’s entry file. Keep your own package files, login and socket. Install `ytdl-core@4.11.5` and, if necessary, `baileys@7.3.1` with npm. For direct video searches, run the Python setup command below in the same directory as `youtube.mjs`.
+1. Copy `play.mjs`, `commons.mjs` and `youtube.mjs` beside your bot’s entry file. Keep your own package files, login and socket. Install `baileys@7.3.1` if needed. See [YouTube setup](SETUP.md) to enable direct video results.
 2. Set `OWNER_NUMBER` to the owner's WhatsApp number with country code and digits only. Make sure the environment is loaded before creating the handler. You can also pass the number using `createSongHandler({ ownerNumber: yourExistingOwnerNumber })`.
 3. Create one handler at startup. In an ES module, add these lines.
 
@@ -136,8 +139,11 @@ Use Node.js 24 and two different WhatsApp accounts. On Windows, extract the ZIP,
 | ONLINE_SEARCH | Enabled by default. Set to off for local files only |
 | LISTEN_LINKS | Enabled by default. Set to off to disable listening links |
 | YOUTUBE_SEARCH | Enabled by default. Set to off to disable direct video search |
+| YOUTUBE_API_KEY | Restricted YouTube Data API v3 key for public video searches |
+| YOUTUBE_REGION | Two-letter region code. Defaults to IN |
+| PLAY_AS_FILE | Optional. Set to on to make .play behave like .mp3 and skip listening links |
 
-2. Run these commands from the extracted project folder. For direct YouTube title searches, install the optional helper between `npm ci` and `npm start`. Use `npm run setup:youtube` on Linux. The equivalent Python command on Windows is `python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --upgrade --target .yt-meta yt-dlp==2026.12.12`. Use `python3` in place of `python` for Linux. Without the helper, pasted links, saved MP3s, CC0 search, Apple Music links and YouTube Music search links still work.
+2. Run these commands from the project folder.
 
 ```sh
 npm ci
@@ -153,7 +159,7 @@ npm start
 If the catalog lacks a title, you can add your own MP3 that you have permission to share.
 
 1. In a private chat with the bot, attach your MP3 as a **Document**. Add the caption `.save Morning Sky` and send. Wait for “Saved”. If the app doesn't offer a caption, send the MP3 first and reply to that same file with `.save Morning Sky` within ten minutes. The bot needs to see both messages while running.
-2. Go to the private chat or group that should receive it. Send `.play Morning Sky`. Open the returned MP3 document to play it. WhatsApp controls playback on each phone.
+2. Go to the private chat or group that should receive it. Send `.play Morning Sky` and tap play on the audio reply. Send `.mp3 Morning Sky` for a named document.
 3. You can also put `Morning Sky.mp3` directly into the server's private `songs` folder. The bot scans this folder and the uploads folder for each request.
 
 Only the owner can run these commands. The bot sends the MP3 without re-encoding it. It does not change your existing `!play` queue or start a voice chat.
@@ -178,7 +184,7 @@ Open **Live Simulator & Player**, choose **Select MP3s**, select your own files,
 
 ### Checks
 
-- If you only get YouTube Music search pages, check that the build ran the Python setup step successfully. A blocked provider, a timeout or a weak match can also cause the search link to appear. If Python is unavailable, use `npm ci` as the build command to run without the optional helper.
+- If you only get YouTube Music search pages, check [YouTube setup](SETUP.md) and your API quota. A network timeout or a weak match can also cause a search link.
 
 - If the bot ignores you, confirm the two numbers, the owner account and the bot's group membership. Test in a DM first. If WhatsApp provides only an unmapped private identifier, the command is ignored until the owner can be verified.
 - To check online access separately, run `npm run check:online` after `npm ci` in this ZIP. This tests the [CC0 Emotional Piano sample](https://commons.wikimedia.org/wiki/File:Emotional_piano.wav) from Wikimedia. Use `npm run check:online -- --backup` for FreePD. Wait for any active cooldown to end before testing the affected provider. Neither command uses your WhatsApp login.

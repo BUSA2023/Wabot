@@ -123,7 +123,7 @@ async function main() {
     enableRecentMessageCache: true,
     logger
   });
-  bindBot(sock, auth, botNumber, createSongHandler({ ownerNumber, playAsFile: true }), console.log, pairing, stop);
+  bindBot(sock, auth, botNumber, createSongHandler({ ownerNumber }), console.log, pairing, stop);
   pairing.configure(connect, auth.backend);
   const server = healthServer(pairing);
   const port = Number(process.env.PORT || 3000);

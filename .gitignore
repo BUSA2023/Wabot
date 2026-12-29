@@ -4,3 +4,9 @@ data/
 .env.*
 .yt-meta/
 *.sqlite*
+
+# Keep account credentials and private audio out of Git.
+cookies.txt
+*cookies*.txt
+*.cookie
+songs/*.mp3

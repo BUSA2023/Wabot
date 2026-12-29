@@ -1,9 +1,9 @@
 {
   "name": "wa-radio-play",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
-  "description": "Owner-only WhatsApp audio library with CC0 search and listening links",
+  "description": "Owner-only WhatsApp MP3 library with CC0 audio and YouTube Data API search",
   "engines": {
     "node": "24.x"
   },
@@ -11,13 +11,11 @@
     "start": "node --env-file-if-exists=.env bot.mjs",
     "test": "node --test test/*.test.mjs",
     "check:online": "node check-online.mjs",
-    "setup:youtube": "rm -rf .yt-meta && python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --upgrade --target .yt-meta yt-dlp yt-dlp-ejs",
-    "build:render": "npm ci && npm run setup:youtube"
+    "build:render": "npm ci && node --check play.mjs && node --check youtube.mjs && node --check bot.mjs"
   },
   "dependencies": {
     "baileys": "7.3.1",
     "pg": "8.23.1",
-    "qrcode": "1.5.4",
-    "ytdl-core": "4.11.5"
+    "qrcode": "1.5.4"
   }
 }

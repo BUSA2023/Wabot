@@ -8,7 +8,7 @@ import {createSongHandler} from '../play.mjs';
 
 const id='8MDmdvlh3VU';
 const page='https://www.youtube.com/watch?v='+id;
-test('ytdl-core extracts an ID from a watch, mobile, music, short or shared link',()=>{
+test('videoId extracts an ID from a watch, mobile, music, short or shared link',()=>{
   for(const url of [page,'https://youtu.be/'+id+'?si=private','https://music.youtube.com/watch?v='+id,'https://m.youtube.com/watch?v='+id,'https://youtube.com/shorts/'+id]) {
     assert.equal(videoId(url),id);
     assert.equal(watchPage(videoId(url)),page);
